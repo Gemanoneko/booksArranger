@@ -1863,6 +1863,12 @@ class PublicResearch:
                 facts['gap_search']['series_wait']={'sources':closed,'tries':waited+1}
             elif lookup['fields'].get('series')=='no_answer' and not review['series']:
                 facts['gap_search']['series_wait']={'sources':closed,'tries':waited,'published_without':True}
+        if local.get('shared_album') and not sergei and not his_series and not result['reasons']:
+            verified = filled.get('series') or {}
+            if not (verified.get('source_url') and verified.get('name') and verified.get('number')):
+                reason = 'The album title is shared by different books. The numbered series for this book could not be verified.'
+                result['reasons'] = [reason]
+                result['identity_hold'] = {'kind': 'title_author', 'detail': reason}
         return result
 
     def fill_gaps(self,ask,gaps,stop,budget,progress=lambda *_:None,skip=()):
@@ -1943,7 +1949,9 @@ class PublicResearch:
     def _gap_fill_once(self,local,title,author,stop,budget,waits,progress,result):
         import series_certainty,canonical_names,wikidata_books
         gaps=set(local['gaps']);found={'closed':[],'asked':[],'closures':[],'doubtful':[]}
-        partial=bool(local['fields']['author'].get('partial'))
+        shared_album=bool(local.get('shared_album'))
+        partial=bool(local['fields']['author'].get('partial')) and not shared_album
+        fantlab_options={'shared_album':True} if shared_album else {}
         facts=local.get('series_facts') if isinstance(local.get('series_facts'),dict) else {'volume':edition_volume(title)[1]}
         # 0.31.0 (R16, the detail look-up's bounded tries): a source it has settled for this book, or that is not due yet,
         # is not asked; each source asked is named, and each closure keeps why (the app's own limit and a busy catalog are
@@ -1965,7 +1973,7 @@ class PublicResearch:
             return None
         if gaps&{'original_title','author_full'}:
             progress('FantLab','Filling missing original title')
-            catalog=attempt('fantlab',lambda:self._gap_fantlab(title,author,partial,stop,budget,result))
+            catalog=attempt('fantlab',lambda:self._gap_fantlab(title,author,partial,stop,budget,result,**fantlab_options))
             if catalog:found['catalog']=catalog
         # 0.30.0 item 3: what each series source did: 'answered' (a series, "none", or an answer it could not use),
         # 'limited' (only rate-limited: the app's own request bounds, the site's pause or its pacing) or 'closed' (any
@@ -1995,7 +2003,7 @@ class PublicResearch:
             series=certain(series_attempt('goodreads',lambda:self._series_goodreads(title,author,stop,budget,result)))
             if not series:
                 progress('FantLab','Filling missing series position')
-                series=certain(series_attempt('fantlab',lambda:self._series_fantlab(title,author,partial,stop,budget,result)))
+                series=certain(series_attempt('fantlab',lambda:self._series_fantlab(title,author,partial,stop,budget,result,**fantlab_options)))
         # Wikidata, the work's own record (0.31.0 step 2): asked for the original-work facts when FantLab has none; for the
         # English title of a work written in neither Russian nor English (FantLab names such a work only in its own
         # language, ruling R1); for the series when the sources before it have none; and for the English name of a series
@@ -2270,7 +2278,7 @@ class PublicResearch:
         self._gap_receipt(page,result,page,['series','number'])
         return {'provider':'goodreads','name':series_spelling(name),'number':position,'source_url':page}
 
-    def _series_fantlab(self,title,author,partial,stop,budget,result,work=None):
+    def _series_fantlab(self,title,author,partial,stop,budget,result,work=None,*,shared_album=False):
         """Fallback: the innermost FantLab cycle holding the work, or None. FantLab gives no number, so the
         position is counted in the cycle's own order among its works of the same kind; works FantLab marks
         as extras ("plus") are not numbered. Co-written works are accepted when every credited person
@@ -2302,7 +2310,18 @@ class PublicResearch:
         api='https://api.fantlab.ru/work/'+str(cycles[0]['work_id'])+'/extended'
         cycle=self.client.json(api,stop,budget)
         if not isinstance(cycle,dict) or not isinstance(cycle.get('children'),list):raise ValueError('Malformed catalog cycle')
-        numbered=[c for c in cycle['children'] if isinstance(c,dict) and c.get('deep')==1 and c.get('work_type_id')==work.get('work_type_id') and not c.get('plus')]
+        children=[c for c in cycle['children'] if isinstance(c,dict) and c.get('deep')==1 and not c.get('plus')]
+        numbered=[c for c in children if c.get('work_type_id')==work.get('work_type_id')]
+        if shared_album and cycles[0]['work_type_id']==4 and work.get('work_type_id') in (1,3):
+            # Some cycles list novels and standalone collections in the same book order, with their short stories
+            # nested below them. Only use this mixed order for the exact, separately named books of a shared album.
+            # A direct child of an unexpected kind could change that order, so the provider can name but not number it.
+            book_children=[c for c in children if c.get('work_type_id') in (1,3)]
+            book_ids=[c.get('work_id') for c in book_children]
+            numbered=book_children if _fantlab_work_title_matches(work,title) \
+                and cycle.get('work_id')==cycles[0]['work_id'] and all(c.get('work_type_id') in (1,3,45) for c in children) \
+                and all(type(book_id) is int and book_id>0 for book_id in book_ids) and len(set(book_ids))==len(book_ids) \
+                and any(c.get('work_id')==work['work_id'] and c.get('work_type_id')==work['work_type_id'] for c in book_children) else []
         position=next((index for index,child in enumerate(numbered,1) if child.get('work_id')==work['work_id']),None)
         # 0.30.0 item 6 (Sergei 2026-11-18): the series in the language it was written in ("Harry Potter", not «Гарри Поттер»).
         # 0.31.0 (R1): the candidate also carries the cycle's Russian name and its language, for the one naming rule
@@ -2326,7 +2345,7 @@ class PublicResearch:
     def _gap_receipt(self,url,result,citation,fields):
         result['sources'].append(self.client.receipt(url)|{'url':citation,'api_url':url,'kind':'catalog_gap','verified_identity':False,'fields':fields})
 
-    def _gap_fantlab(self,title,author,partial,stop,budget,result):
+    def _gap_fantlab(self,title,author,partial,stop,budget,result,*,shared_album=False):
         from local_identity import title_key
         url='https://api.fantlab.ru/search-works?'+urllib.parse.urlencode({'q':title,'onlymatches':1})
         records=self.client.json(url,stop,budget)
@@ -2341,7 +2360,11 @@ class PublicResearch:
         api='https://api.fantlab.ru/work/'+str(ids[0])+'/extended'
         data=self.client.json(api,stop,budget)
         if not isinstance(data,dict) or data.get('work_id')!=ids[0]:raise ValueError('Catalog work changed')
-        if any(marker in text(data.get('work_type_name')).casefold() for marker in ('antholog','collection','сборник','цикл','cycle','эпопея')):return None
+        if any(marker in text(data.get('work_type_name')).casefold() for marker in ('antholog','collection','сборник','цикл','cycle','эпопея')):
+            # Only this independently corroborated per-book title can make a single-author collection a metadata match.
+            # This does not certify the recording or its chapters, and never uses an umbrella album as a work title.
+            if not shared_album or data.get('work_type_id')!=3 or not _fantlab_work_title_matches(data,title):
+                return None
         authors=[a for a in data.get('authors',[]) if isinstance(a,dict) and a.get('type')=='autor'] if isinstance(data.get('authors'),list) else []
         if len(authors)!=1:return None
         native=text(authors[0].get('name'));latin=_latin_credit(authors[0].get('name_orig')) or text(authors[0].get('name_orig'))
@@ -2758,6 +2781,14 @@ def _fantlab_names(record):
     names=[v for v in (record.get('name'),record.get('rusname'),record.get('altname')) if isinstance(v,str) and v]
     alt=record.get('altname') if isinstance(record.get('altname'),str) else ''
     return names+[part for part in re.split(r'\s*;\s*|\s+/\s+',alt) if part]
+
+
+def _fantlab_work_title_matches(work,title):
+    from local_identity import title_key
+    aliases=work.get('work_name_alts')
+    names=[work.get('work_name'),work.get('work_name_orig')]+(aliases if isinstance(aliases,list) else [])
+    return title_key(title) in {title_key(name) for name in names if isinstance(name,str) and name.strip()}
+
 
 def _ancestor_folders(row):
     """The names of a book's folders, up to four levels above each file (ruling 39's first step reads them: _local_latin)."""
