@@ -299,6 +299,10 @@ class NameWrite(SeriesBackfill):
         self.wake = threading.Event()
         self.thread = None
         self.progress = None
+        # This subclass owns its ledger setup instead of calling SeriesBackfill.__init__, but its inherited pass
+        # still takes the approval gate and its approval needs a local gate when no series worker is attached.
+        self._approval_gate = threading.RLock()
+        self._admission_gate = threading.RLock()
         with connect(self.database) as db:
             db.execute(TABLE)
 
@@ -404,7 +408,8 @@ class NameWrite(SeriesBackfill):
         Bound to the book's manifest as it is now and to that exact path; written by the next pass. by: 'rules', always:
         nothing else may open this door (ValueError). reasons: the list's reasons for the names, kept with the record."""
         series = getattr(self.merge, 'series_backfill', None)
-        with getattr(series, '_admission_gate', self._admission_gate):
+        gate = getattr(series, '_admission_gate', None)
+        with (gate if gate is not None else self._admission_gate):
             return self._approve(job_id, names, target, by, reasons)
 
     def _approve(self, job_id, names, target, by, reasons):
