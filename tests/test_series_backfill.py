@@ -224,6 +224,45 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual({(e['field'],e['reviewer_actor']) for e in context['metadata_evidence']},{('series','user'),('number','user'),('title','user')})
         self.assertEqual(context['metadata_facts']['title_source']['approval_digest'],plan['digest'])
 
+    def test_operator_move_dispatch_does_not_replan_its_own_queued_move(self):
+        import book_move
+
+        lib,merge,backfill,args=self.operator_fixture()
+        merge.series_backfill=backfill
+        plan=backfill.operator_preview(*args)
+        backfill.approve_operator(*args,lib.job_id,plan['digest'])
+        backfill.run_pass()
+        record=backfill.entry(lib.job_id)['record']
+        # Dispatch the action during the window before the writer records its queue receipt.
+        record.pop('follow_up')
+        backfill._set(lib.job_id,'done','',record)
+        output=json.loads(lib.row()['output'])
+        target=Path(plan['to'])
+
+        def queue(place, start, override=None):
+            with connect(lib.db) as db:
+                return book_move.plan(db,job_id=lib.job_id,kind='base',candidate_id=lib.candidate,start=start,
+                                      folder=str(place.parent),root=str(lib.root),name=place.name,origin='user',override_id=override)
+
+        with patch.object(backfill,'_follow_up') as follow:
+            exact=queue(target,output)
+            merge._follow_up_now(exact['move_id'])
+            follow.assert_not_called()
+            with connect(lib.db) as db:
+                self.assertEqual(book_move.load(db,exact['move_id'])['state'],'queued')
+                book_move.cancel(db,exact['move_id'])
+            merge._follow_up_now(exact['move_id'])
+            follow.assert_called_once_with(lib.job_id)
+            for place,start,override in (
+                    (target.with_name('Another Book.m4b'),output,None),
+                    (target,dict(output,sha256='a'*64),None),
+                    (target,output,str(uuid.uuid4()))):
+                with self.subTest(place=place,sha256=start['sha256'],override=override):
+                    follow.reset_mock()
+                    other=queue(place,start,override)
+                    merge._follow_up_now(other['move_id'])
+                    follow.assert_called_once_with(lib.job_id)
+
     def test_operator_refuses_destination_taken_after_approval(self):
         lib,_merge,backfill,args=self.operator_fixture()
         plan=backfill.operator_preview(*args)
