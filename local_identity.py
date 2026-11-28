@@ -2392,6 +2392,46 @@ def _original_from_file_name(title, author, members, candidates, index=None):
                 sources=title['sources'] + [{'kind': 'file name', 'value': Path(members[0]['path']).stem}])
 
 
+def _work_under_shared_album(members, root, siblings, index, album):
+    """Use a book's own title when its folder, filenames and title tags agree under a shared album."""
+    if not members or not root or not index or siblings != []:
+        return None
+    folders = {Path(member['path']).parent for member in members}
+    if len(folders) != 1:
+        return None
+    folder = next(iter(folders))
+    parent = folder.parent
+    title = clean_title(folder.name)
+    key = title_key(title)
+    album_key = title_key(album)
+    if not key or key == album_key or script(title) != script(album) or not work_name(title) or CHAPTER_LABEL.match(title):
+        return None
+    if norm(str(parent)) == norm(str(Path(root))):
+        return None
+    numbered = len(members) > 1
+    for member in members:
+        tags = _tags(member)
+        if title_key(tags.get('album')) != album_key or title_key(Path(member['path']).stem, numbered) != key \
+                or title_key(tags.get('title'), numbered) != key:
+            return None
+        credits = [tags[tag] for tag in AUTHOR_TAGS if text(tags.get(tag))]
+        if not credits or not all(same_person(credit, parent.name) for credit in credits):
+            return None
+    # The parent must actually be the credited author's folder. Another book by the same author must use this exact
+    # album, too. A folder alone, a generic root-level album, or a conflicting title tag cannot override the album.
+    albums = (index.get('sibling_albums') or {}).get(str(parent)) or {}
+    books = index.get('folder_books') or {}
+    own_work = title_key(work_name(title))
+    for other, name in albums.items():
+        other_title = title_key(work_name(Path(other).name))
+        if other == str(folder) or other_title in ('', own_work, album_key) or title_key(name) != album_key:
+            continue
+        credits = (books.get(other) or {}).get(name) or ()
+        if credits and all(same_person(credit, parent.name) for credit in credits):
+            return title
+    return None
+
+
 class _Readers:
     """Who reads in this library and this book (guard 1)."""
 
@@ -2440,6 +2480,7 @@ def identify(row, root='', siblings=None, readers=None, index=None, rules=None):
     # ------------------------------------------------------------ title (one source is enough)
     part = _part_book(row, root, siblings, components, numbered_names=True)
     title = None
+    shared_album = ''
     tag_title_author = ''
     if part and part['title']:
         title = dict(part['title'])
@@ -2491,6 +2532,15 @@ def identify(row, root='', siblings=None, readers=None, index=None, rules=None):
                 title['value'] = clean_title(dotted[2])
                 title['how'] += ' (the author named before the title is set aside)'
                 tag_title_author = text(dotted[1])
+            if field == 'album' and not tag_title_author:
+                own = _work_under_shared_album(members, root, siblings, index, title['value'])
+                if own:
+                    shared_album = title['value']
+                    ignored.append({'field': 'album', 'value': shared_album, 'why': 'shared by distinct books by this author'})
+                    title = {'state': 'green', 'value': own, 'basis': 'folder_name',
+                             'how': 'the book folder, file names and title tags agree; the album is shared with another book',
+                             'sources': [{'kind': 'folder', 'value': own}, {'kind': 'file name', 'value': members[0]['filename']},
+                                         {'kind': 'embedded', 'field': 'title', 'value': text(_tags(members[0]).get('title'))}]}
     if title is None:
         named = dict(row.get('numbered_set') or {})
         if named.get('name') and (garbled(named['name']) or norm(clean_title(named['name'])) in JUNK_TITLES):
@@ -3031,6 +3081,7 @@ def identify(row, root='', siblings=None, readers=None, index=None, rules=None):
     part_book = {'parts': part['parts'], 'position': part['position'], 'set_title': part['set_title'], 'members': list(part['members']),
                  'requires_own_chapters': True} if part and not part['blocked'] else None
     return {'version': IDENTITY_VERSION, 'accepted': accepted, 'route': route if accepted else None, 'part_book': part_book, 'fields': fields,
+            **({'shared_album': shared_album} if shared_album else {}),
             'series': series, 'gaps': gaps, 'ignored': ignored, 'conflicts': conflicts, 'ask': ask,
             # Ruling 52's mark: the series and number came from the name's split and nothing confirms the series. Since R22
             # (0.31.0) such a series is not set at all, so this is always False; the key stays for what reads it.
