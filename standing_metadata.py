@@ -87,7 +87,11 @@ def validate_policy(row,review,facts):
     if origin.get('status')!=('verified' if language else 'unknown') or language and not re.fullmatch('[a-z]{2,3}',language):raise ValueError('Original language provenance invalid')
     if review.get('original_language')!=('Russian' if language=='ru' else 'Other' if language else 'Unknown'):raise ValueError('Original and recording languages confused')
     basis=facts.get('title_basis')
-    if basis not in ('published_english','verified_original','source_russian','local_agreement'):raise ValueError('Invalid title provenance')
+    if basis=='entered_after_publication':
+        source=facts.get('title_source') or {}
+        if not isinstance(source,dict) or source.get('rule')!='his' or source.get('provider')!='user' or not re.fullmatch(r'[0-9a-f]{64}',str(source.get('approval_digest',''))):
+            raise ValueError('Invalid finished-title approval provenance')
+    elif basis not in ('published_english','verified_original','source_russian','local_agreement'):raise ValueError('Invalid title provenance')
     identity=facts.get('identity_basis')
     if identity not in (None,'local_agreement'):raise ValueError('Invalid identity provenance')
     if identity=='local_agreement':

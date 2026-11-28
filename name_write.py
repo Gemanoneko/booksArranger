@@ -209,10 +209,17 @@ def facts_named(facts, was, now, reasons=None):
         facts['authors'] = [now['canonical_author']]
     if now.get('title') != was.get('title'):
         provider, url = _source(reasons)
-        facts['title_source'] = {'rule': 'english', 'provider': provider, 'url': url, 'split': False}
-        facts['original_title_lookup'] = {'state': 'found', 'title': now['title'], 'provider': provider, 'url': url}
-        if facts.get('title_basis') == 'source_russian':
-            facts['title_basis'] = 'published_english'  # it is no longer the Russian source's own title
+        if provider == 'user':
+            previous = facts.get('entered_names') or {}
+            approved = next(reason['approval_digest'] for reason in reasons if reason.get('provider') == 'user' and reason.get('kind') == 'title')
+            facts['entered_names'] = dict(previous, fields=list(dict.fromkeys([*previous.get('fields', []), 'title', 'series', 'number'])))
+            facts['title_basis'] = 'entered_after_publication'
+            facts['title_source'] = {'rule': 'his', 'provider': 'user', 'url': '', 'split': False, 'approval_digest': approved}
+        else:
+            facts['title_source'] = {'rule': 'english', 'provider': provider, 'url': url, 'split': False}
+            facts['original_title_lookup'] = {'state': 'found', 'title': now['title'], 'provider': provider, 'url': url}
+            if facts.get('title_basis') == 'source_russian':
+                facts['title_basis'] = 'published_english'  # it is no longer the Russian source's own title
     return facts
 
 
@@ -259,13 +266,15 @@ def catalog_list(db, manifest, was, now, reasons=None):
         if isinstance(data.get('metadata_facts'), dict):
             data['metadata_facts'] = facts_named(data['metadata_facts'], was, now, reasons)
         provider, url = _source(reasons)
-        why = "Written into the finished audiobook's tags by the app's rules (Sergei 2026-11-23, ruling R27)."
+        operator = provider == 'user'
+        why = "Written into the finished audiobook's tags after your explicit metadata approval." if operator else "Written into the finished audiobook's tags by the app's rules (Sergei 2026-11-23, ruling R27)."
         for field, value in names.items():
             if field == 'author':
                 continue  # the folder's name; the credit is canonical_author
             data.setdefault('metadata_evidence', []).append({
                 'field': 'title' if field == 'title' else 'authors', 'cited_value': value, 'source_url': url if field == 'title' else '',
-                'retrieved_utc': series_backfill._stamp(), 'reviewer_actor': 'assistant', 'reviewer_identity': 'Books Arranger name write', 'basis': why})
+                'retrieved_utc': series_backfill._stamp(), 'reviewer_actor': 'user' if operator else 'assistant',
+                'reviewer_identity': 'Books Arranger name write', 'basis': why})
         db.execute('UPDATE candidate_context SET data=? WHERE id=? AND revision=?', (json.dumps(data, ensure_ascii=False), manifest['candidate_id'], context[0]))
 
 
@@ -394,6 +403,11 @@ class NameWrite(SeriesBackfill):
         """The rules filed this finished book under new names (the list's item: sorting_moves 'names') and at `target`.
         Bound to the book's manifest as it is now and to that exact path; written by the next pass. by: 'rules', always:
         nothing else may open this door (ValueError). reasons: the list's reasons for the names, kept with the record."""
+        series = getattr(self.merge, 'series_backfill', None)
+        with getattr(series, '_admission_gate', self._admission_gate):
+            return self._approve(job_id, names, target, by, reasons)
+
+    def _approve(self, job_id, names, target, by, reasons):
         if by != BY:
             raise ValueError(NOT_BY_RULES)
         names = {field: str(names[field]) for field in FIELDS if field in (names or {}) and str(names[field]).strip()}

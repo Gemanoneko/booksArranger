@@ -49,12 +49,13 @@ def create_temp(path, data):
 
 class Library:
     """One published book in a private library and the catalog rows that describe it."""
-    def __init__(self,base,faststart=False,separate_sorted=False):
+    def __init__(self,base,faststart=False,separate_sorted=False,hierarchy=False):
         """separate_sorted: as installed, the source library and the Sorted output folder are different folders."""
         self.base=base;self.root=base/'library';self.db=base/'catalog.sqlite3';self.stage_root=base/'merge-cache'/'audio-staging';self.stage_root.mkdir(parents=True)
         self.source_root=self.root
         if separate_sorted:self.root=base/'Audiobooks Sorted';self.source_root.mkdir(parents=True)
         self.review={'title':TITLE,'canonical_author':AUTHOR,'author':AUTHOR,'original_language':'Russian','series':'','number':'','genre':'','topic':'','narrator':'','multi_author':False,'anthology':False}
+        if hierarchy:self.review['organization_policy']='books-hierarchy-v2'
         self.path=Path(propose('',str(self.root),'audiobook',{},self.review)['path']);self.path.parent.mkdir(parents=True)
         make_book(self.path,faststart)
         self.job_id=str(uuid.uuid4());self.candidate=str(uuid.uuid4())
@@ -186,6 +187,55 @@ class BackfillTests(unittest.TestCase):
         def catalog(self,job_id,record):seen.append(critical_sections.open_sections());return real(self,job_id,record)
         with patch.object(SeriesBackfill,'catalog',catalog):backfill.run_pass()
         self.assertEqual(lib.state(backfill),('done',''));self.assertEqual(seen,[['a file rename']]);self.assertEqual(critical_sections.open_sections(),[])
+
+    def operator_fixture(self):
+        lib=Library(self.lib.base/'operator',separate_sorted=True,hierarchy=True)
+        merge=lib.merge()
+        merge.inventory.output_root=str(lib.root)
+        merge.reviews=SimpleNamespace(_row=Mock(return_value={'id':lib.candidate,'revision':2,'fingerprint':'b'*64}))
+        merge._finished=Mock(return_value=({},'base',lib.job_id))
+        merge._sorting_move=Mock(return_value={'state':'move_queued'})
+        backfill=lib.backfill(merge,found=None)
+        args=(lib.candidate,2,'The Finished Title','Chronicles', '2')
+        return lib,merge,backfill,args
+
+    def test_operator_approval_binds_preview_and_survives_restart(self):
+        lib,merge,backfill,args=self.operator_fixture()
+        plan=backfill.operator_preview(*args)
+        self.assertEqual(Path(plan['to']).parent,lib.root/AUTHOR/'Chronicles')
+        with self.assertRaisesRegex(ValueError,'changed since the preview'):
+            backfill.approve_operator(*args,lib.job_id,'9'*64)
+        self.assertIsNone(backfill.entry(lib.job_id))
+        old=lib.path.read_bytes()
+        self.assertEqual(backfill.approve_operator(*args,lib.job_id,plan['digest'])['state'],'pending')
+        self.assertEqual(lib.path.read_bytes(),old)
+        restarted=lib.backfill(merge,found=None)
+        restarted.run_pass()
+        result=restarted.approve_operator(*args,lib.job_id,plan['digest'])
+        self.assertEqual(result['state'],'done')
+        self.assertFalse(lib.path.exists())
+        merge._sorting_move.assert_called_once_with(lib.job_id,plan['to'],origin='user')
+        final=json.loads(lib.row()['output']);manifest=json.loads(lib.row()['manifest'])
+        self.assertEqual([manifest['metadata'][field] for field in ('title','series','number')],list(args[2:]))
+        self.assertTrue(merge._output_valid(final))
+        self.assertTrue(merge._identity_current(final))
+        with connect(lib.db) as db:
+            context=json.loads(db.execute('SELECT data FROM candidate_context').fetchone()[0])
+        self.assertEqual({(e['field'],e['reviewer_actor']) for e in context['metadata_evidence']},{('series','user'),('number','user'),('title','user')})
+        self.assertEqual(context['metadata_facts']['title_source']['approval_digest'],plan['digest'])
+
+    def test_operator_refuses_destination_taken_after_approval(self):
+        lib,_merge,backfill,args=self.operator_fixture()
+        plan=backfill.operator_preview(*args)
+        backfill.approve_operator(*args,lib.job_id,plan['digest'])
+        Path(plan['to']).parent.mkdir(parents=True,exist_ok=True)
+        Path(plan['to']).write_bytes(b'other book')
+        backfill.run_pass()
+        result=backfill.approve_operator(*args,lib.job_id,plan['digest'])
+        self.assertEqual(result['state'],'held')
+        self.assertIn('destination already exists',result['reason'])
+        self.assertEqual(sha(lib.path),lib.original)
+        self.assertEqual(Path(plan['to']).read_bytes(),b'other book')
 
     def test_a_book_outside_the_sorted_folder_is_left_as_it_is(self):
         # Audit m4: no temp file, rename or delete inside a source folder: the output folder unset, the book's folder

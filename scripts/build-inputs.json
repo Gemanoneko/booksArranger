@@ -3,7 +3,7 @@
   "electronVersion": "44.4.5",
   "builderVersion": "26.15.3",
   "iconConverterVersion": "1.2.3",
-  "packageLockSha256": "ee8a6d4037aea4b1a7a6d60b85325f983daa98d42ceb72e44df6a656cc824653",
+  "packageLockSha256": "50916aa9f931da6726e8a9eb89dc03ce5404059f484f26c22a64cac9b53d039f",
   "seedDirectory": "build-cache/pack-inputs",
   "files": {
     "electron/electron-v44.4.5-win32-x64.zip": {

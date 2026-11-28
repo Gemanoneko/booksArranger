@@ -7,6 +7,10 @@
 - Distinguish separately named books that share one album tag. Verify each book and its numbered series before automatic filing.
 - Use the catalog cycle order for series that include novels and standalone collections.
 
+### Added
+
+- Apply an explicitly approved title and series correction to a verified audiobook, including its filename and series folder.
+
 ## [v0.31.4] - 2026-11-26
 
 ### Fixed

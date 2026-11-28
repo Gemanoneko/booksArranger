@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
-from local_identity import identify, revalidate, summary, title_forms
+from local_identity import identify, revalidate, settled, summary, title_forms
 from public_research import PublicResearch
 
 
@@ -66,6 +66,13 @@ class SharedAlbumIdentityTests(unittest.TestCase):
         research._gap_fill = Mock(return_value={'closed': [], 'unfilled': ['series']})
         missing = research.lookup(row, str(self.root))
         self.assertTrue(any('numbered series' in reason for reason in missing['reasons']))
+        research.with_names.side_effect = lambda _row, _root, local: settled(local, self.title, self.author, 'entered', {'author'})
+        author_only = research.lookup(row, str(self.root))
+        self.assertIn('series', research._gap_fill.call_args.args[0]['gaps'])
+        self.assertTrue(any('numbered series' in reason for reason in author_only['reasons']))
+        research.with_names.side_effect = lambda _row, _root, local: settled(local, self.title, self.author, 'approved', {'author'})
+        self.assertEqual(research.lookup(row, str(self.root))['reasons'], [])
+        research.with_names.side_effect = lambda _row, _root, local: local
         research._gap_fill.return_value = {'closed': [], 'unfilled': [], 'series': {
             'name': 'Adventures on the Tide', 'number': '2', 'provider': 'goodreads',
             'source_url': 'https://www.goodreads.com/book/show/42', 'number_from': 'source'}}
@@ -84,6 +91,7 @@ class SharedAlbumIdentityTests(unittest.TestCase):
         children = [{'work_id': 11, 'work_type_id': 1, 'deep': 1}, {'work_id': 12, 'work_type_id': 3, 'deep': 1},
                     {'work_id': 20, 'work_type_id': 45, 'deep': 2}, {'work_id': 21, 'work_type_id': 45, 'deep': 1},
                     {'work_id': 13, 'work_type_id': 3, 'deep': 1}, {'work_id': 99, 'work_type_id': 4, 'deep': 1, 'plus': 1}]
+        mismatched_author = set()
 
         def response(url, _stop, _budget):
             parts = urlsplit(url)
@@ -96,9 +104,10 @@ class SharedAlbumIdentityTests(unittest.TestCase):
             if number == 50:
                 return parent | {'work_name_orig': series, 'lang_code': 'en', 'children': children}
             native, original, kind, label = works[number]
+            author = 'John Other' if number in mismatched_author else self.author
             return {'work_id': number, 'work_name': native, 'work_name_orig': original, 'work_type_id': kind,
                     'work_type_name': label, 'lang_code': 'en', 'parents': {'cycles': [[parent]]},
-                    'authors': [{'type': 'autor', 'name': self.author, 'name_orig': self.author}]}
+                    'authors': [{'type': 'autor', 'name': author, 'name_orig': author}]}
 
         client = Mock(database=None)
         client.json.side_effect = response
@@ -117,6 +126,10 @@ class SharedAlbumIdentityTests(unittest.TestCase):
                 self.assertEqual((result['review']['title'], result['review']['series'], result['review']['number']),
                                  (original, series, str(position)))
                 self.assertEqual(result['metadata_facts']['series_source']['url'], 'https://fantlab.ru/work50')
+        mismatched_author.add(13)
+        self.assertTrue(any('numbered series' in reason for reason in research.lookup(
+            self.candidate(works[13][0]), str(self.root))['reasons']))
+        mismatched_author.clear()
         children.insert(1, {'work_id': 23, 'work_type_id': 2, 'deep': 1})
         self.assertTrue(any('numbered series' in reason for reason in research.lookup(
             self.candidate(works[13][0]), str(self.root))['reasons']))
