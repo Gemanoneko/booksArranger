@@ -161,10 +161,12 @@ LOOKING = {'/api/inspect', '/api/open-folder', '/api/candidate/names', '/api/aut
 # the author rules, a delete preview that is not queued) change nothing, so their reply no longer throws away the shared
 # status computation (Handler.response, status_control): under load every panel read restarted it from the beginning.
 READ_ONLY_POSTS = frozenset(LOOKING | {'/api/candidate/routing-preview', '/api/candidate/approve-preview', '/api/candidate/delete-preview',
-                                       '/api/candidate/join-preview','/api/sorting-moves','/api/filing/record','/api/filing/could-not'})
+                                       '/api/candidate/join-preview','/api/sorting-moves','/api/filing/record','/api/filing/could-not',
+                                       '/api/audiobook/finished-metadata/preview'})
 # 0.30.0 sorting moves (Sergei 2026-11-18, items 2, 5 and 6): the planned list (read) and its approval (moves only the books of
 # the exact list Sergei saw, named by its digest). Nothing moves a book in Sorted without that approval.
 SORTING_ROUTES = ('/api/sorting-moves', '/api/sorting-moves/apply',
+                  '/api/audiobook/finished-metadata/preview', '/api/audiobook/finished-metadata/apply',
                   # 0.31.0 milestone B (R18, R24): the app applies the list itself. Two reads for the page: the record of the
                   # renames and moves it made (Judy 3.4) and the books it could not rename or move, with reason keys (3.4a).
                   '/api/filing/record', '/api/filing/could-not')
@@ -1614,6 +1616,18 @@ class Handler(BaseHTTPRequestHandler):
             # 0.30.0: the books in Sorted the app now files elsewhere (items 2, 5, 6) and those left as they are. Reads only.
             self.shape(data,set())
             self.response(200,self.server.merge.sorting_moves());return
+        if path in ('/api/audiobook/finished-metadata/preview','/api/audiobook/finished-metadata/apply'):
+            preview=path.endswith('/preview')
+            self.shape(data,{'library','id','revision','title','series','number'} | (set() if preview else {'job_id','digest'}))
+            _library,id,revision=self.candidate_identity(data)
+            values=[self.text_value(data[key],1000) for key in ('title','series','number')]
+            worker=self.server.merge.series_backfill
+            try:
+                result=worker.operator_preview(id,revision,*values) if preview else worker.approve_operator(
+                    id,revision,*values,self.uuid_value(data['job_id']),self.fingerprint_value(data['digest']))
+            except ValueError as error:
+                self.response(409,{'error':str(error),'code':'refused'});return
+            self.response(200,result);return
         if path=='/api/filing/record':
             # 0.31.0 (Judy 3.4): newest first, at most 200 entries; 'search' looks in every entry (title, author, both paths).
             self.shape(data,set(),{'search','limit'})

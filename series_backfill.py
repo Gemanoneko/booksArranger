@@ -74,7 +74,7 @@ MOVE_WAITS = 'Series found. Moving it into its series folder waits for your appr
 # refusal of that list still applies) and the same approve() below, with record 'approved_by': 'rules'. So a series is
 # written only for a book the list lets through, bound to its manifest and to the exact path the list names.
 WRITE_WITHOUT_APPROVAL = 'hold'
-APPROVAL_KEYS = ('move_approved', 'approved_found', 'approved_target', 'approved_binding', 'approved_utc', 'approved_by', 'approved_names', 'approved_name_reasons')
+APPROVAL_KEYS = ('move_approved', 'approved_found', 'approved_target', 'approved_binding', 'approved_utc', 'approved_by', 'approved_names', 'approved_name_reasons', 'operator_plan')
 WRITE_WAITS = 'Series found. Writing it into the file and renaming it waits for your approval.'
 # The reason the 81 books were held by that bug. Such a book is looked up once more (a lookup only: its file is never touched
 # without approval), so its series is found again under 0.30.0's rules (item 6: the original-language name) and it then
@@ -452,6 +452,8 @@ class SeriesBackfill:
         self.wake = threading.Event()
         self.thread = None
         self.progress = None
+        self._approval_gate = threading.RLock()
+        self._admission_gate = threading.RLock()
         with connect(self.database) as db:
             db.execute(TABLE)
 
@@ -860,6 +862,10 @@ class SeriesBackfill:
         names (0.31.0 ruling R27): {'title', 'author', 'canonical_author'} the rules also file the book under (the list's
         item 'names'); they are written into the file in the same rewrite (one rewrite per book). Only the rules approve
         names (ValueError otherwise). reasons: the list's reasons for them, kept with the record (the title's source)."""
+        with self._admission_gate:
+            return self._approve(job_id, found, target, by, names, reasons)
+
+    def _approve(self, job_id, found, target, by, names, reasons):
         entry = self.entry(job_id)
         rows = self._rows('SELECT manifest FROM audio_jobs WHERE job_id=?', (job_id,))
         if not entry or entry['state'] != 'held' or not rows:
@@ -871,6 +877,8 @@ class SeriesBackfill:
         if names and self._names_in_hand(job_id):
             raise ValueError(name_write.BEING_WRITTEN)
         record = dict(entry['record'])
+        if record.get('operator_plan'):
+            raise ValueError('This book has a separate approved metadata edit.')
         record.pop('approved_names', None)
         record.pop('approved_name_reasons', None)
         if names:
@@ -890,6 +898,100 @@ class SeriesBackfill:
         record.pop('approved_failed', None)  # a new approval of a move that could not run before
         self._set(job_id, 'pending', '', record)
         self.wake.set()
+
+    def operator_preview(self, candidate_id, revision, title, series, number):
+        """Plan an explicit title and series correction to one verified audiobook."""
+        import book_move
+        import entered_names
+        from storage_relocation_native import retained_job
+        entered_names.check({'title': title, 'series': series, 'number': number})
+        title, series, number = title.strip(), series.strip(), number.strip()
+        if not series or not re.fullmatch(r'[1-9][0-9]{0,4}', number) or int(number) > 65535:
+            raise ValueError('Enter a series and its positive whole-number position.')
+        merge = self.merge
+        row = merge.reviews._row('Audiobooks', candidate_id, revision)
+        finished = merge._finished(candidate_id)
+        if not finished or finished[1] != 'base':
+            raise ValueError('This book has no current original verified audiobook.')
+        job_id = finished[2]
+        if retained_job(self.database, job_id):
+            raise ValueError('This audiobook is retained by a storage move.')
+        rows = self._rows("SELECT * FROM audio_jobs WHERE job_id=? AND state='completed' AND output IS NOT NULL", (job_id,))
+        if not rows:
+            raise ValueError('The audiobook has no completed publication.')
+        job = rows[0]
+        manifest, output = json.loads(job['manifest']), json.loads(job['output'])
+        if manifest.get('candidate_id') != row['id']:
+            raise ValueError('The audiobook no longer belongs to this book.')
+        try:
+            refusal = self.unsafe(job)
+        except (Blocked, Later) as error:
+            raise ValueError(str(error)) from None
+        if refusal:
+            raise ValueError(refusal)
+        if not output.get('sha256') or not output.get('parent_identity') or output.get('size', 0) <= 0:
+            raise ValueError('The audiobook has no complete verified output receipt.')
+        old = ordinary(output['final_path'])
+        merge._require_sorted(old)
+        facts = manifest.get('metadata_facts') or {}
+        with connect(self.database) as db:
+            moved = book_move.have(db) and db.execute("SELECT 1 FROM book_moves WHERE job_id=? AND state NOT IN ('failed','cancelled')", (job_id,)).fetchone()
+        if moved or facts.get('destination_override') or manifest['metadata'].get('series'):
+            raise ValueError('This audiobook already has a series or a chosen folder.')
+        if title == manifest['metadata'].get('title'):
+            raise ValueError('Enter a title different from the published audiobook title.')
+        root = published_root(manifest, output)
+        configured = getattr(merge.inventory, 'output_root', None)
+        if not configured or root != ordinary(configured) or not old.is_relative_to(root):
+            raise ValueError('The audiobook is outside the configured sorted library.')
+        review = dict(manifest['metadata'], title=title, series=series, number=number)
+        target = self._operator_target(manifest, output, review)
+        if target == str(old) or not self._absent({'root': str(root)}, target, report_error=True):
+            raise ValueError('The planned audiobook name already exists.')
+        plan = {'job_id': job_id, 'candidate_id': candidate_id, 'revision': row['revision'], 'fingerprint': row['fingerprint'],
+                'from': str(old), 'to': target, 'title': title, 'series': series, 'number': number,
+                'manifest': encoded(manifest)[1], 'output': encoded(output)[1]}
+        return dict(plan, digest=encoded(plan)[1])
+
+    @staticmethod
+    def _operator_target(manifest, output, review):
+        from metadata import propose
+        root = published_root(manifest, output)
+        facts = dict(manifest.get('metadata_facts') or {}, series_state='verified')
+        target = propose('', str(root), 'audiobook', {}, review, automatic_facts=facts).get('path')
+        if not target or not ordinary(target).is_relative_to(root) or ordinary(target).suffix.lower() != '.m4b':
+            raise ValueError('No valid audiobook name for this series and title.')
+        return str(ordinary(target))
+
+    def approve_operator(self, candidate_id, revision, title, series, number, job_id, digest):
+        """Accept the exact preview once, then let the normal worker prove, rewrite and move the file."""
+        if not self._approval_gate.acquire(blocking=False):
+            raise ValueError('A series check is running. Try the same approval again shortly.')
+        try:
+            with self._admission_gate:
+                return self._approve_operator(candidate_id, revision, title, series, number, job_id, digest)
+        finally:
+            self._approval_gate.release()
+
+    def _approve_operator(self, candidate_id, revision, title, series, number, job_id, digest):
+        entry = self.entry(job_id) or {}
+        record = entry.get('record', {})
+        prior = record.get('operator_plan') or {}
+        if prior and (prior.get('digest'), prior.get('candidate_id')) == (digest, candidate_id):
+            return {'job_id': job_id, 'state': entry['state'], 'reason': entry['reason'], 'follow_up': record.get('follow_up')}
+        if prior or record.get('move_approved') or record.get('temp') or entry.get('state') in (*ACTIVE, 'pending', 'done') or self._names_in_hand(job_id):
+            raise ValueError('The audiobook already has a pending or completed rewrite.')
+        plan = self.operator_preview(candidate_id, revision, title, series, number)
+        if (plan['job_id'], plan['digest']) != (job_id, digest):
+            raise ValueError('The audiobook or its planned place changed since the preview.')
+        found = {'name': plan['series'], 'number': plan['number'], 'provider': 'user', 'source_url': ''}
+        names = {'title': plan['title']}
+        self._set(job_id, 'pending', '', dict(operator_plan=plan, move_approved=True, approved_found=found,
+                                             approved_target=plan['to'], approved_binding=plan['manifest'],
+                                             approved_utc=_stamp(), approved_by='user', approved_names=names,
+                                             approved_name_reasons=[{'kind': 'title', 'provider': 'user', 'approval_digest': plan['digest']}]))
+        self.wake.set()
+        return {'job_id': job_id, 'state': 'pending'}
 
     def _follow_up(self, job_id):
         """0.30.0 item 2: after an approved book's series was written into it ('done'), its move into the series folder
@@ -923,7 +1025,7 @@ class SeriesBackfill:
             # An approved write in the book's own folder (the guard): it is where it belongs; there is no move to make.
             self._set(job_id, 'done', '', dict(record, follow_up={'state': 'none', 'reason': 'Written in its own folder', 'at': _stamp()}))
             return
-        hook = getattr(self.merge, 'sorting_follow_up', None)
+        hook = self._operator_follow_up if record.get('operator_plan') else getattr(self.merge, 'sorting_follow_up', None)
         if not callable(hook):
             return
         try:
@@ -935,6 +1037,23 @@ class SeriesBackfill:
             return
         record = {key: value for key, value in record.items() if key != 'follow_up_wait'}
         self._set(job_id, 'done', '', dict(record, follow_up=dict(answer, at=_stamp())))
+
+    def _operator_follow_up(self, job_id, approved, placed):
+        rows = self._rows("SELECT manifest,output FROM audio_jobs WHERE job_id=? AND state='completed'", (job_id,))
+        entry = self.entry(job_id)
+        record = entry['record']
+        plan = record['operator_plan']
+        if not rows:
+            return {'state': 'refused', 'reason': 'The completed audiobook is no longer in the catalog.'}
+        manifest, output = json.loads(rows[0]['manifest']), json.loads(rows[0]['output'])
+        review = manifest['metadata']
+        same_metadata = all(review.get(field) == plan[field] for field in ('title', 'series', 'number'))
+        if not same_metadata or output.get('final_path') != placed or output.get('sha256') != record.get('new_sha256') or self._operator_target(manifest, output, review) != approved:
+            return {'state': 'refused', 'reason': 'The audiobook or its planned place changed since approval.'}
+        try:
+            return self.merge._sorting_move(job_id, approved, origin='user')
+        except ValueError as error:
+            return {'state': 'later' if self.merge._passing(error) else 'refused', 'reason': str(error)}
 
     # ------------------------------------------------------------------ pass
     def candidates(self):
@@ -1025,10 +1144,11 @@ class SeriesBackfill:
         return min([now, *times]) if times else 0
 
     def run_pass(self):
-        try:
-            self._pass()
-        finally:
-            self.progress = None
+        with self._approval_gate:
+            try:
+                self._pass()
+            finally:
+                self.progress = None
 
     def _pass(self):
         if self.research is None:
@@ -1585,7 +1705,20 @@ class SeriesBackfill:
         approved = self.entry(job_id)
         given = approved['record'] if approved else {}
         names, reasons = {}, []
-        if given.get('move_approved') and given.get('approved_by') == 'rules' and isinstance(given.get('approved_names'), dict):
+        operator = given.get('operator_plan')
+        if operator and (operator['manifest'] != encoded(manifest)[1] or operator['output'] != encoded(output)[1]):
+            raise Held('The verified audiobook changed since the metadata was approved.')
+        if operator:
+            try:
+                candidate = self.merge.reviews._row('Audiobooks', operator['candidate_id'], operator['revision'])
+            except ValueError:
+                raise Held('The book changed since the metadata was approved.') from None
+            if candidate.get('fingerprint') != operator['fingerprint']:
+                raise Held('The book changed since the metadata was approved.')
+            target_root = str(published_root(manifest, output))
+            if not self._absent({'root': target_root}, operator['to'], report_error=True):
+                raise Held('The approved destination already exists or cannot be proven empty.')
+        if given.get('move_approved') and (given.get('approved_by') == 'rules' or operator) and isinstance(given.get('approved_names'), dict):
             import name_write
             names = {field: str(value) for field, value in given['approved_names'].items() if field in name_write.FIELDS and str(value).strip()}
             reasons = [dict(reason) for reason in given.get('approved_name_reasons') or [] if isinstance(reason, dict)]
@@ -1646,7 +1779,8 @@ class SeriesBackfill:
                 if not prior.get('move_approved'):
                     raise Held(MOVE_WAITS)
                 planned = getattr(self.merge, 'sorting_target', None)
-                if callable(planned) and os.path.normcase(str(planned(job_id, found) or '')) != os.path.normcase(str(prior.get('approved_target'))):
+                expected = self._operator_target(manifest, output, review) if operator else planned(job_id, found) if callable(planned) else prior.get('approved_target')
+                if os.path.normcase(str(expected or '')) != os.path.normcase(str(prior.get('approved_target'))):
                     raise Held('The planned place changed since you approved it; look at the list again. Nothing was changed')
                 record.update({key: prior[key] for key in APPROVAL_KEYS if key in prior})
                 record['series_folder'] = str(new.parent)
@@ -1664,7 +1798,7 @@ class SeriesBackfill:
                 # What he approved is the plan's path (sorting_moves: it may also name his one author folder); as for a
                 # series folder, the series is written here and the verified move follows when that is another folder.
                 planned = getattr(self.merge, 'sorting_target', None)
-                expected = str(planned(job_id, found) or '') if callable(planned) else str(new)
+                expected = self._operator_target(manifest, output, review) if operator else str(planned(job_id, found) or '') if callable(planned) else str(new)
                 if os.path.normcase(expected) != os.path.normcase(str(prior.get('approved_target') or '')):
                     raise Held('The planned place changed since you approved it; look at the list again. Nothing was changed')
                 record.update({key: prior[key] for key in APPROVAL_KEYS if key in prior})
@@ -2043,10 +2177,11 @@ class SeriesBackfill:
                 data = json.loads(context[1])
                 if isinstance(data.get('metadata_facts'), dict):
                     data['metadata_facts'] = dict(data['metadata_facts'], series_state='verified', series_source=source)
-                why = 'Series and position added after publication from %s (Sergei 2026-10-18 series backfill).' % record['provider']
+                operator = bool(record.get('operator_plan'))
+                why = 'Series and position entered after explicit approval.' if operator else 'Series and position added after publication from %s (Sergei 2026-10-18 series backfill).' % record['provider']
                 for field, value in (('series', review['series']), ('number', review['number'])):
                     data.setdefault('metadata_evidence', []).append({'field': field, 'cited_value': value, 'source_url': record['source_url'],
-                                                                    'retrieved_utc': _stamp(), 'reviewer_actor': 'assistant',
+                                                                    'retrieved_utc': _stamp(), 'reviewer_actor': 'user' if operator else 'assistant',
                                                                     'reviewer_identity': 'Books Arranger series backfill', 'basis': why})
                 db.execute('UPDATE candidate_context SET data=? WHERE id=? AND revision=?',
                            (json.dumps(data, ensure_ascii=False), manifest['candidate_id'], context[0]))

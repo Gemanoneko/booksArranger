@@ -3780,7 +3780,8 @@ class MergeService:
         source=facts.get('title_source') if isinstance(facts.get('title_source'),dict) else None
         agreed=(result.get('local_agreement') or facts.get('local_agreement') or {}) if isinstance(result,dict) else {}
         title=agreed.get('title') if isinstance(agreed.get('title'),dict) else {}
-        if title.get('state') in ('entered','approved'):return {'origin':'entered','rule':'his','split':False}
+        if title.get('state') in ('entered','approved') or source and source.get('rule')=='his' and source.get('provider')=='user':
+            return {'origin':'entered','rule':'his','split':False}
         if source is None:return {'origin':'unknown','rule':'','split':False}
         found={'origin':'source' if source.get('rule') in ('english','russian_original') and source.get('provider') else 'files','rule':str(source.get('rule') or ''),'split':bool(source.get('split'))}
         if found['origin']=='source':found.update(provider=str(source['provider']),source_url=str(source.get('url') or ''))

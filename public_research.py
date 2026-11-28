@@ -1497,8 +1497,13 @@ class PublicResearch:
         # series he typed or saved: that name is his and is never renamed.
         own_series=local.get('series') if isinstance(local.get('series'),dict) else {}
         his_series=own_series.get('provider')=='entered' or bool({'series','number'}&(set(local.get('names_entered') or [])|set(local.get('names') or {})))
+        approved_names=any(fields[field].get('state')=='approved' for field in ('title','author'))
+        needs_shared_series=bool(local.get('shared_album')) and not approved_names and not his_series
         asked=dict(local,gaps=list(local['gaps'])+['series_name']) if own_series.get('name') and own_series.get('number') and not his_series \
             and local_identity.script(own_series['name'])!='latin' and not local.get('part_book') else local
+        if needs_shared_series and 'series' not in asked['gaps']:
+            # Saving an author clears the ordinary gaps, but does not establish the order of a book in this set.
+            asked=dict(asked,gaps=[*asked['gaps'],'series'])
         waits=[];filled=self._gap_fill(asked,title,author,stop,{'remaining':0},[],progress,result) if asked['gaps'] else {'closed':[],'unfilled':[]}
         confirmed = _confirmed_corbett_fields(local,title,author)
         durable = retained_fields or confirmed
@@ -1863,7 +1868,7 @@ class PublicResearch:
                 facts['gap_search']['series_wait']={'sources':closed,'tries':waited+1}
             elif lookup['fields'].get('series')=='no_answer' and not review['series']:
                 facts['gap_search']['series_wait']={'sources':closed,'tries':waited,'published_without':True}
-        if local.get('shared_album') and not sergei and not his_series and not result['reasons']:
+        if needs_shared_series and not result['reasons']:
             verified = filled.get('series') or {}
             if not (verified.get('source_url') and verified.get('name') and verified.get('number')):
                 reason = 'The album title is shared by different books. The numbered series for this book could not be verified.'
@@ -2318,7 +2323,10 @@ class PublicResearch:
             # A direct child of an unexpected kind could change that order, so the provider can name but not number it.
             book_children=[c for c in children if c.get('work_type_id') in (1,3)]
             book_ids=[c.get('work_id') for c in book_children]
-            numbered=book_children if _fantlab_work_title_matches(work,title) \
+            credits=[credit for credit in work.get('authors') or [] if isinstance(credit,dict) and credit.get('type')=='autor']
+            author_matches=len(credits)==1 and any(_same_people(author,[credits[0].get(key)],False)
+                                                    for key in ('name','name_orig') if credits[0].get(key))
+            numbered=book_children if author_matches and _fantlab_work_title_matches(work,title) \
                 and cycle.get('work_id')==cycles[0]['work_id'] and all(c.get('work_type_id') in (1,3,45) for c in children) \
                 and all(type(book_id) is int and book_id>0 for book_id in book_ids) and len(set(book_ids))==len(book_ids) \
                 and any(c.get('work_id')==work['work_id'] and c.get('work_type_id')==work['work_type_id'] for c in book_children) else []
