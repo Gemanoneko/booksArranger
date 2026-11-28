@@ -7170,12 +7170,27 @@ class MergeService:
         found=[]
         with connect(self.inventory.database) as db:
             if not book_move.have(db):return found
-            row=db.execute('SELECT job_id FROM book_moves WHERE move_id=?',(move_id,)).fetchone()
-            if row is None:return found
+            move=book_move.load(db,move_id)
+            if move is None:return found
+            job_id=move['job_id']
             for table,attr in self.WRITE_LEDGERS:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():continue
-                entry=db.execute("SELECT state,json_extract(record,'$.move_approved'),json_extract(record,'$.follow_up') IS NOT NULL FROM "+table+" WHERE job_id=?",(row[0],)).fetchone()
-                if entry:found.append((attr,row[0],entry[0],entry[0]=='done' and bool(entry[1]) and not entry[2]))
+                entry=db.execute("SELECT state,json_extract(record,'$.move_approved'),json_extract(record,'$.follow_up') IS NOT NULL,record FROM "+table+" WHERE job_id=?",(job_id,)).fetchone()
+                if not entry:continue
+                pending=entry[0]=='done' and bool(entry[1]) and not entry[2]
+                if pending and attr=='series_backfill' and move['state']=='queued' and move['kind']=='base' and move['origin']=='user' and move['override_id'] is None:
+                    record=json.loads(entry[3])
+                    plan=record.get('operator_plan') or {}
+                    if plan.get('job_id')==job_id and plan.get('candidate_id')==move['candidate_id']:
+                        # This is the operator's own follow-up and already starts from the rewritten file. Dispatch
+                        # can get here before the writer records the queue receipt. Run this move without re-planning.
+                        start={'final_path':record.get('new_path'),'sha256':record.get('new_sha256'),
+                               'size':record.get('new_size'),'identity':record.get('new_identity')}
+                        if all(start.get(key) for key in ('final_path','sha256','size')) \
+                                and book_move.same_location(move.get('from'),start) \
+                                and book_move.key(move['target_path'])==book_move.key(plan.get('to'))==book_move.key(record.get('approved_target')):
+                            pending=False
+                found.append((attr,job_id,entry[0],pending))
         return found
 
     def rewriting(self,move_id):
