@@ -21,10 +21,11 @@ function finished(name,extra={}){return bookRow(name,{status:'Audiobook created'
   creation:{status:'Audiobook created',can_create:false,reasons:[],job:{job_id:'job-'+name,state:'Audiobook created',reason:''}},automatic:null,...extra});}
 const chosen={folder:'D:\\Books\\Horror',computed_folder:ROOT+'\\Без автора',computed_path:ROOT+'\\Без автора\\X.m4b',outside_sorted:true};
 backend={...backend,audiobook_output_root:ROOT,audiobook_jobs:{...backend.audiobook_jobs,attention_counts:{},todo_still_checking:0}};
-let destAnswer=null;const sent=[],opened=[];const baseFetch=context.fetch;
+let destAnswer=null,correctionAnswer=null;const sent=[],opened=[],corrections=[];const baseFetch=context.fetch;
 context.fetch=async(route,options)=>{
   const data=options?.body?JSON.parse(options.body):undefined;
   if(route==='/api/candidate/destination'){calls.push({route,options});sent.push(data);return destAnswer?destAnswer(data):{ok:true,status:200,json:async()=>({outcome:'unchanged'})};}
+  if(route.startsWith('/api/audiobook/finished-metadata/')){corrections.push({route,data});return correctionAnswer(route,data);}
   if(route==='/api/open-folder'){calls.push({route,options});opened.push(data);return {ok:true,status:200,json:async()=>({opened:true})};}
   if(route==='/api/candidate/approve-preview'){calls.push({route,options});return {ok:true,status:200,json:async()=>({preview:{path:'x.m4b',taken:false}})};}
   return baseFetch(route,options);
@@ -259,6 +260,30 @@ const press=async button=>{button.focus();return button.handlers.click({stopProp
   paint([finished('ur')]);tr=trOf('cand-ur');pickAnswer='D:\\Books\\Horror';
   destAnswer=()=>({ok:false,status:409,json:async()=>({cause:'unfinished',code:'unfinished',error:RESTART})});await press(choose(tr));
   assert.equal(stateLine(tr).textContent,RESTART);
+  // Explicit correction of a finished book with an entered series.
+  paint([finished('edit',{finished_correction:{title:'Старое название',author:'Author A',series:'Старая серия',number:'2'}})]);
+  tr=trOf('cand-edit');const edit=byText(tr,'Correct audiobook details…')[0];assert.ok(shown(edit));
+  await press(edit);const field=name=>get('finished-correction-'+name),preview=field('preview'),apply=field('apply');
+  assert.equal(document.activeElement,field('cancel'));assert.equal(field('series').value,'Старая серия');assert.equal(apply.disabled,true);
+  const proposed=(data)=>({candidate_id:data.id,revision:data.revision,job_id:'job-edit',digest:'a'.repeat(64),from:HAT,to:NEW,title:data.title,series:data.series,number:data.number,tags:{album:data.series+' - 2 - '+data.title}});
+  field('title').value='The Finished Title';field('series').value='New Series';
+  let reply;correctionAnswer=(_route,data)=>new Promise(resolve=>{reply=()=>resolve(ok(proposed(data))());});
+  const stale=preview.handlers.click();field('title').value='A Different Title';field('title').handlers.input();reply();await stale;
+  assert.equal(field('plan').hidden,true);assert.equal(apply.disabled,true,'a response for edited values is not applicable');
+  correctionAnswer=(route,data)=>route.endsWith('/preview')?ok(proposed(data))():ok({job_id:'job-edit',state:'pending'})();
+  await preview.handlers.click();assert.equal(apply.disabled,false);
+  assert.ok(field('values').children.some(item=>item.textContent===HAT));assert.ok(field('values').children.some(item=>item.textContent===NEW));
+  await apply.handlers.click();assert.equal(corrections.at(-1).data.digest,'a'.repeat(64));
+  assert.equal(corrections.at(-1).data.title,'A Different Title');assert.equal(corrections.filter(item=>item.route.endsWith('/apply')).length,1);
+  assert.match(stateLine(tr).textContent,/Correction queued/);assert.equal(document.activeElement,edit);
+  // The stale location remains a recorded location until the queued check replies; it is never displayed as proven.
+  run('destNotes.clear();lastChosenFolder=null');
+  paint([finished('locate',{audiobook_ready:false,output:null,recorded_audiobook_location:{path:HAT,absolute:HAT}})]);tr=trOf('cand-locate');
+  assert.match(goes(tr),/^Recorded location /);assert.equal(choose(tr).title,'Verify the audiobook’s location before moving it.');
+  destAnswer=()=>({ok:true,status:202,json:async()=>({queued:true,id:'locate-q',position:1})});
+  await press(choose(tr));assert.equal(stateLine(tr).textContent,'Checking the audiobook’s current location…');
+  context.outcomeFixture={queued_actions:[],queue_running:null,queue_outcomes:[{id:'locate-result',action:'destination',book_id:'cand-locate',result:'refused',cause:'relink_unverified',error:'The sorted library could not be checked completely.'}]};
+  run('syncQueue(outcomeFixture)');assert.match(stateLine(tr).textContent,/sorted library could not be checked completely/);assert.match(goes(tr),/^Recorded location /);
   console.log('PASS 0.23.1 destination: the block on every row, Choose folder… with the stub picker, the chosen folder lines, reset and its confirmation, move states and every failure, Now in, Open book folder');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 `;

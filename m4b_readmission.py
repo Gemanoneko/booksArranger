@@ -12,12 +12,13 @@ import json
 
 import retry_refusal
 
-KINDS=('retry','repair')
+FRESH_CONVERSION='fresh_conversion'
+KINDS=('retry','repair',FRESH_CONVERSION)
 SCHEMA=('CREATE TABLE IF NOT EXISTS m4b_readmissions(parent_job_id TEXT PRIMARY KEY,kind TEXT NOT NULL,'
         'seq INTEGER NOT NULL UNIQUE,state TEXT NOT NULL,child_job_id TEXT UNIQUE,detail TEXT NOT NULL DEFAULT \'\','
         'requested TEXT NOT NULL,updated TEXT NOT NULL)')
 # Priority order: requests not yet admitted, and admitted children that have not started yet.
-_ORDER=("SELECT r.parent_job_id,r.kind,r.state,r.child_job_id FROM m4b_readmissions r "
+_ORDER=("SELECT r.parent_job_id,r.kind,r.state,r.child_job_id,r.seq FROM m4b_readmissions r "
         "LEFT JOIN audio_jobs c ON c.job_id=r.child_job_id "
         "WHERE r.state='queued' OR r.state='admitted' AND c.state='pending' ORDER BY r.seq")
 
@@ -34,22 +35,38 @@ def _order(db):
     """Read-only: no table yet means nothing is queued."""
     return [tuple(row) for row in db.execute(_ORDER)] if _exists(db) else []
 
-def request(db,parent_job_id,kind,now,origin=None):
+def request(db,parent_job_id,kind,now,origin=None,*,revision=None,retained=False):
     """Accept a Retry/Repair click (idempotent while queued). Caller checks static eligibility. origin 'automatic': the
     automatic pass queued it, so the row says nothing is needed (0.21.1)."""
     if kind not in KINDS:raise ValueError('Unknown re-admission kind')
-    ensure(db);db.execute('BEGIN IMMEDIATE')
+    if kind==FRESH_CONVERSION and type(revision) is not int:raise ValueError('Fresh conversion needs the current review revision')
+    ensure(db)
+    if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
     row=db.execute('SELECT state FROM m4b_readmissions WHERE parent_job_id=?',(parent_job_id,)).fetchone()
     if not row or row[0] in ('refused','withdrawn'):  # 0.30.0: a withdrawn request may be pressed again
         seq=db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM m4b_readmissions').fetchone()[0]
-        db.execute('INSERT OR REPLACE INTO m4b_readmissions VALUES(?,?,?,?,?,?,?,?)',(parent_job_id,kind,seq,'queued',None,json.dumps({'origin':origin}) if origin else '',_stamp(now),_stamp(now)))
+        detail={'revision':revision,'retained':retained} if kind==FRESH_CONVERSION else {'origin':origin} if origin else {}
+        db.execute('INSERT OR REPLACE INTO m4b_readmissions VALUES(?,?,?,?,?,?,?,?)',(parent_job_id,kind,seq,'queued',None,json.dumps(detail) if detail else '',_stamp(now),_stamp(now)))
     return describe(db,parent_job_id)
+
+def fresh_request(db,parent_job_id):
+    """Exact saved request to compare again in the child insertion transaction."""
+    row=db.execute("SELECT seq,detail FROM m4b_readmissions WHERE parent_job_id=? AND kind=? AND state='queued'",
+                   (parent_job_id,FRESH_CONVERSION)).fetchone() if _exists(db) else None
+    if not row:return None
+    detail=json.loads(row[1])
+    return row[0],detail['revision'],detail['retained']
+
+def commit_fresh_request(db,parent_job_id,child_job_id,expected,now):
+    if expected!=fresh_request(db,parent_job_id):raise ValueError('The saved new conversion request changed')
+    db.execute("UPDATE m4b_readmissions SET state='admitted',child_job_id=?,detail='',updated=? WHERE parent_job_id=?",
+               (child_job_id,now,parent_job_id))
 
 def describe(db,job_id):
     """{'queued_next':True,'position':n,...} while waiting; refusal or admission facts after. Read-only."""
     if not _exists(db):return None
     order=_order(db)
-    for position,(parent,kind,state,child) in enumerate(order,1):
+    for position,(parent,kind,state,child,_) in enumerate(order,1):
         if job_id in (parent,child):
             saved=db.execute('SELECT detail FROM m4b_readmissions WHERE parent_job_id=?',(parent,)).fetchone()
             detail=json.loads(saved[0] or '{}') if saved else {}
@@ -85,7 +102,7 @@ def next_job(db_factory,admit,now,report=None):
         if not order:
             if report:report({'state':'idle','reason':'','job_id':None})
             return None
-        parent,kind,state,child=order[0]
+        parent,kind,state,child,seq=order[0]
         if state=='admitted':
             # 0.30.0: its check is over (the child converts now); 'checking' stayed reported for the parent until the next
             # retry request, so the jobs panel would name a retry check that no longer runs.
@@ -101,13 +118,13 @@ def next_job(db_factory,admit,now,report=None):
             return None
         with db_factory() as db:
             if result.get('requeued') and result.get('job_id'):
-                admitted=db.execute("UPDATE m4b_readmissions SET state='admitted',child_job_id=?,detail=?,updated=? WHERE parent_job_id=? AND state='queued'",
-                    (result['job_id'],json.dumps({'reason':result.get('reason','')}),_stamp(now),parent)).rowcount
+                admitted=db.execute("UPDATE m4b_readmissions SET state='admitted',child_job_id=?,detail=?,updated=? WHERE parent_job_id=? AND seq=? AND state='queued'",
+                    (result['job_id'],json.dumps({'reason':result.get('reason','')}),_stamp(now),parent,seq)).rowcount
                 if not admitted:_withdrawn_meanwhile(db,parent,result['job_id'],now)
             else:
                 refusal=retry_refusal.record(result.get('reason'),result.get('cause'),_stamp(now))
-                db.execute("UPDATE m4b_readmissions SET state='refused',detail=?,updated=? WHERE parent_job_id=? AND state='queued'",
-                    (json.dumps(refusal,ensure_ascii=False),_stamp(now),parent))
+                db.execute("UPDATE m4b_readmissions SET state='refused',detail=?,updated=? WHERE parent_job_id=? AND seq=? AND state='queued'",
+                    (json.dumps(refusal,ensure_ascii=False),_stamp(now),parent,seq))
 
 WITHDRAWN_REASON='Set aside: its Retry or Repair was cancelled before it started. Nothing ran.'
 

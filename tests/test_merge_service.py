@@ -1,4 +1,4 @@
-import base64,contextlib,json,shutil,sqlite3,subprocess,tempfile,time,unittest
+import base64,contextlib,json,os,shutil,sqlite3,subprocess,tempfile,time,unittest
 from unittest.mock import patch
 from pathlib import Path
 from scanner import Inventory,connect
@@ -7,7 +7,7 @@ from merge_service import MergeService
 from audio_pipeline import digest
 from encoding_policy import PROFILE
 
-AREA=Path(__file__).resolve().parents[1]/'scratch'/'merge-tests';AREA.mkdir(parents=True,exist_ok=True)
+AREA=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',Path(__file__).resolve().parents[1]/'scratch'))/'merge-tests';AREA.mkdir(parents=True,exist_ok=True)
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
 
 class NativeMoveStartupFenceTests(unittest.TestCase):
@@ -42,16 +42,23 @@ class NativeMoveStartupFenceTests(unittest.TestCase):
 
 class MergeTests(unittest.TestCase):
     def setUp(self):
+        self.set_up_audio()
+
+    def set_up_audio(self,count=2,suffix='mp3'):
         self.temp=tempfile.TemporaryDirectory(dir=AREA);self.base=Path(self.temp.name)
         self.audio=self.base/'audio';self.audio.mkdir();folder=self.audio/'Book';folder.mkdir()
         self.sources=[]
-        for i in (1,2):
-            path=folder/(str(i)+'.mp3')
-            subprocess.run([shutil.which('ffmpeg'),'-v','error','-nostdin','-n','-f','lavfi','-i','sine=frequency=440:duration=0.3','-ar','44100','-ac','1','-c:a','libmp3lame','-b:a','128k',str(path)],check=True,timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        for i in range(1,count+1):
+            path=folder/f'{i}.{suffix}'
+            codec='aac' if suffix=='m4b' else 'libmp3lame'
+            subprocess.run([shutil.which('ffmpeg'),'-v','error','-nostdin','-n','-f','lavfi','-i','sine=frequency=440:duration=0.3','-ar','44100','-ac','1','-c:a',codec,'-b:a','128k',str(path)],check=True,timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self.sources.append(path)
         (folder/'cover.png').write_bytes(PNG)
         roots={'Audiobooks':str(self.audio),'Podcasts':str(self.base/'podcasts'),'Ebooks':str(self.base/'ebooks')}
-        def reader(path,kind,stop):return {'title':'Book','track_title':'Chapter '+Path(path).stem,'tags':{'album':'Book','comment':'Original comment'},'probe':{'format':{'duration':'0.3'}},'method':'private fixture'}
+        def reader(path,kind,stop):
+            probe={'format':{'duration':'0.3'}}
+            if suffix=='m4b':probe['streams']=[{'codec_type':'audio','codec_name':'aac','sample_rate':'44100','channels':1}]
+            return {'title':'Book','track_title':'Chapter '+Path(path).stem,'tags':{'album':'Book','comment':'Original comment'},'probe':probe,'method':'private fixture'}
         self.inv=Inventory(self.base/'catalog.sqlite3',roots,reader);self.inv.launch('Audiobooks');finish_scan(self.inv)
         self.service=MergeService(self.inv,self.base/'cache')
         self.review={'title':'Book','author':'Author Name','canonical_author':'Name Author','original_language':'Other','series':'Series','number':'2','genre':'Fantasy','multi_author':False,'anthology':False,'narrator':'Reader','topic':''}
@@ -73,6 +80,52 @@ class MergeTests(unittest.TestCase):
             if time.monotonic()>deadline:self.fail('Private merge exceeded test deadline')
             time.sleep(.05)
         return self.service.jobs.status()
+
+    def check_fresh_review(self,retained):
+        import scanner
+        import storage_relocation_native
+        from review_backend import source_hash
+        from audio_jobs import RetryRefused
+        row=self.ready()
+        reviews=self.service.reviews
+        manifest=reviews.build_manifest('Audiobooks',row['id'],row['revision'])
+        manifest['metadata']['title']='Earlier frozen title'
+        manifest['destination']=str(self.audio/'Earlier frozen title.m4b')
+        manifest['cleanup_policy']=dict(manifest['cleanup_policy'],enabled=False)
+        parent_id=self.service.jobs.enqueue(manifest)
+        self.service.jobs._update(parent_id,state='needs attention',reason='Previous conversion retained for review')
+        select='SELECT * FROM audio_jobs WHERE job_id=?'
+        parent=self.service.jobs._rows(select,(parent_id,))[0]
+        revised=dict(self.review)
+        with patch.object(storage_relocation_native,'retained_job',return_value=retained), \
+             patch.object(storage_relocation_native,'retained_job_ids',return_value={parent_id} if retained else set()):
+            # Use the same save, approval and track handlers as the Manual review panel.
+            row=reviews.save('Audiobooks',row['id'],row['revision'],revised,False,'Current evidence',cover_id=row['selected_cover']['id'])
+            self.assertGreater(row['revision'],manifest['candidate_revision'])
+            self.assertTrue(row['can_approve'])
+            key='retained_restart' if retained else 'fresh_review'
+            attention=self.service.attention_summary([parent_id])[parent_id]
+            self.assertFalse(attention[key]['allowed'],attention)
+            with self.assertRaisesRegex(RetryRefused,'Manual review'):
+                self.service.start_new_conversion('Audiobooks',row['id'],row['revision'],parent_id)
+            row=reviews.save('Audiobooks',row['id'],row['revision'],revised,True,'Current evidence',cover_id=row['selected_cover']['id'])
+            row=reviews.tracks('Audiobooks',row['id'],row['revision'],row['track_order'],row['included'],True,True,True,evidence_note='Every original is included in reviewed order')
+            self.assertTrue(self.service.attention_summary([parent_id])[parent_id][key]['allowed'])
+            with patch.object(scanner,'fresh_stat',side_effect=AssertionError('Press cannot open sources')):
+                self.assertEqual(self.service.start_new_conversion('Audiobooks',row['id'],row['revision'],parent_id)['state'],'queued')
+            self.assertIsNone(self.service.jobs._thread)
+            with patch('review_backend.source_hash',wraps=source_hash) as hash_source:
+                child_id=self.service._next_m4b_readmission()
+                self.assertEqual(hash_source.call_count,len(self.sources))
+            self.assertIsNotNone(child_id)
+            child=self.service.jobs._rows(select,(child_id,))[0]
+            current=json.loads(child['manifest'])
+            self.assertEqual(current['metadata']['title'],revised['title'])
+            self.assertEqual(current['candidate_revision'],row['revision'])
+            self.assertNotEqual(current['destination'],manifest['destination'])
+            self.assertTrue(self.service._guard(current))
+            self.assertEqual(self.service.jobs._rows(select,(parent_id,))[0],parent)
+            self.assertEqual([digest(path) for path in self.sources],self.hashes)
 
     def test_approved_totals_and_converted_filter_share_cleanup_success(self):
         row=self.ready();initial=self.service.state()
@@ -181,5 +234,21 @@ class MergeTests(unittest.TestCase):
             with self.assertRaises(ValueError):self.service.open_folder('Ebooks','files',self.service.file_id('Audiobooks',str(self.sources[0])))
             with self.assertRaises(ValueError):self.service.open_folder('Audiobooks','candidates',row['id'],'output')
             self.assertEqual(dispatch.call_count,1)
+
+class FreshReviewTests(unittest.TestCase):
+    ready=MergeTests.ready
+    check_fresh_review=MergeTests.check_fresh_review
+
+    def run_review(self,retained,count,suffix):
+        MergeTests.set_up_audio(self,count,suffix)
+        self.addCleanup(MergeTests.tearDown,self)
+        self.check_fresh_review(retained)
+
+    def test_retained_conversion_reapproves_and_rehashes_three_mp3_originals(self):
+        self.run_review(retained=True,count=3,suffix='mp3')
+
+    def test_stale_retry_reapproves_and_rehashes_four_m4b_parts(self):
+        self.run_review(retained=False,count=4,suffix='m4b')
+
 
 if __name__=='__main__':unittest.main()

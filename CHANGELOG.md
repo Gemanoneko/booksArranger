@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.31.7] - 2026-12-04
+
+### Added
+
+- Preview and apply title, series and number corrections for eligible finished audiobooks. The preview shows the exact tags and destination.
+- Start a fresh conversion from the current approved review when an older M4B attempt cannot be retried. Keep the prior attempt and resume queued work through the normal controls.
+
+### Fixed
+
+- Acknowledge Stop promptly during automatic processing, cancel research and show recovery guidance if a worker cannot reach a safe stop.
+- Let Choose folder verify a finished audiobook at its current location before moving it, with the existing publication and collision checks.
+- Show clearer individual results for audiobook join and queue actions.
+
 ## [v0.31.6] - 2026-12-03
 
 ### Fixed

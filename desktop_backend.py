@@ -407,7 +407,9 @@ class DesktopControl:
         automatic = self._automatic()
         jobs_thread = getattr(getattr(merge, 'jobs', None), '_thread', None)
         cleanup = getattr(merge, 'cleanup', None)
+        user_stop = getattr(automatic, 'user_stop_in_progress', None)
         return {'automatic': bool(automatic is not None and getattr(automatic, 'thread', None) and automatic.thread.is_alive()),
+                'automatic_user_stop': callable(user_stop) and user_stop() is True,
                 'converting': bool(jobs_thread and jobs_thread.is_alive()), 'title': '',
                 'cleanup': bool(cleanup is not None and (getattr(cleanup, 'current', None) or getattr(cleanup, 'thread', None) and cleanup.thread.is_alive())),
                 'scanning': bool(self.server.scan_active()), 'library': getattr(self.server, 'active_library', None)}
@@ -483,8 +485,11 @@ class DesktopControl:
         if self.server.scan_active():
             waiting.append({'kind': 'scan', 'title': ''})
         automatic = self._automatic()
+        stop_dispatch = getattr(automatic, '_stop_thread', None)
         if automatic is not None and getattr(automatic, 'thread', None) and automatic.thread.is_alive():
             waiting.append({'kind': 'research' if (getattr(automatic, 'current', None) or {}).get('stage', '').startswith('Research') else 'automatic', 'title': ''})
+        elif stop_dispatch is not None and stop_dispatch.is_alive():
+            waiting.append({'kind': 'automatic', 'title': ''})
         if getattr(self.server, 'merge_admissions', 0):
             waiting.append({'kind': 'approval' if getattr(merge, '__dict__', {}).get('_approve_stops') else 'press', 'title': ''})
         for name in ('series_backfill', 'gap_fill') if lookups else ():
@@ -608,7 +613,8 @@ class DesktopControl:
         plan = []
         if before.get('automatic') and automatic is not None:
             # Continues the saved run, which starts the queue again; its start needs no scan and no pausing queue.
-            plan.append(('automatic', live(getattr(automatic, 'thread', None)) + queue + scan, automatic.start))
+            if not before.get('automatic_user_stop'):
+                plan.append(('automatic', live(getattr(automatic, 'thread', None)) + queue + scan, automatic.start))
         elif before.get('converting') or before.get('cleanup'):
             plan.append(('conversion', queue + scan, self._resume_queue))
         if before.get('scanning') and not before.get('automatic') and before.get('library'):

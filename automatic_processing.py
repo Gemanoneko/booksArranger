@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -38,6 +39,10 @@ MEDIA_WAIT = 'The library drive answered slowly while the app checked this book.
 MEDIA_HELD = ("The library drive answered too slowly 5 times while the app checked this book. Check that the drive is connected "
               "and not busy, then press Scan again.")
 PENDING_POLL = 3.0
+STOP_SLOW_SECONDS = 15.0
+STOP_REASON = 'saving pending work'
+STOP_RECOVERY = ('A worker has not reached a safe stop yet. Use Books Arranger’s tray Quit and reopen '
+                 'the app after it exits. Pending work is kept.')
 
 def failure_diagnostic(error,run_id,phase,candidate_id):
     """Keep code locations, never raw traceback lines, paths or arbitrary error text."""
@@ -119,6 +124,7 @@ class AutomaticProcessing:
     # Defaults for an instance built without __init__ (private test stubs that run _work directly): no book was put
     # back, the run is not closing, no hook is set, no start is pending.
     _requeued=();_closing_run=False;on_started=None;server_closing=None;start_pending=None;_stop_origin=None;_stop_generation=0
+    _stop_thread=None;_stop_dispatch_pending=False;_stop_requested_at=None;_stop_failed=False;_active_run_id=None
     # True while the run was started by the restart restore, not by a press (Senua R-M2): its queue starts leave the
     # cleanups that were already waiting before this launch for Sergei's own Start or Resume.
     restored_without_press=False
@@ -126,6 +132,7 @@ class AutomaticProcessing:
         self.merge=merge;self.inventory=merge.inventory;self.database=self.inventory.database
         self.research=research or PublicResearch(PublicClient(self.database))
         self.lock=threading.RLock();self.stop_event=threading.Event();self.thread=None;self.current=None;self.live_checkpoint=None;self.closed=False;self.volatile_failure=None;self.clock=clock;self.next_retry_at=None
+        self._stop_request_lock=threading.Lock()
         # Books put back on the running run by Start over or release (requeue), taken by the worker in click order;
         # _closing_run is set once the run has passed its last research step, so a later book waits for the next run.
         self._requeued=[];self._closing_run=False
@@ -340,7 +347,7 @@ class AutomaticProcessing:
         # particular, never take merge/scanner locks while holding self.lock.
         if self.closed or server_closing or self._server_closing():return 'closing','The local server is stopping or stopped. Start is unavailable.'
         if self.volatile_failure:return 'failure','Automatic processing cannot restart because its failure record could not be saved.'
-        if state=='Stopping':return 'stopping','Automatic processing is stopping. Wait for it to finish stopping.'
+        if state=='Stopping' or self._stop_dispatch_pending:return 'stopping','Automatic processing is stopping. Wait for it to finish stopping.'
         if state=='Running' or self.thread and self.thread.is_alive():return 'running','Automatic processing is already running.'
         # Sergei, rulings 2 and 1a (2026-10-24): done books go to Audiobooks Sorted. Without a separate output folder
         # (the repo launchers, a missing audiobook-sources.json) a run would publish into a source folder.
@@ -373,7 +380,13 @@ class AutomaticProcessing:
             if gone:
                 counts['held']-=db.execute("SELECT count(*) FROM automatic_candidates a JOIN book_groups g ON g.id=a.id AND g.revision=a.revision AND g.fingerprint=a.fingerprint "
                                            "WHERE g.superseded=0 AND a.state='Held' AND a.id IN (SELECT value FROM json_each(?))",(json.dumps(sorted(gone)),)).fetchone()[0]
-        state=run['state'] if run else 'Idle'
+        state=run['state'] if run else 'Idle';reason=run['reason'] if run else ''
+        worker=self.thread
+        stopping=self._stop_requested_at is not None and worker and worker.is_alive()
+        if self._stop_dispatch_pending or stopping or self._stop_failed:
+            state='Stopping';reason=self._stop_reason()
+        elif state=='Stopping' and self._stop_requested_at is not None:
+            reason=self._stop_reason()
         with connect(self.database) as db:
             failure=db.execute('SELECT diagnostic FROM automatic_errors WHERE run_id=? ORDER BY created DESC LIMIT 1',(run['id'] if run else '',)).fetchone()
         diagnostic=json.loads(failure['diagnostic']) if failure else None
@@ -385,7 +398,7 @@ class AutomaticProcessing:
         pending=self.start_pending
         with connect(self.database) as db:pause=__import__('pause_state').read(db,'automatic')
         return {'pause':pause,'start_block':{'kind':kind,'clears':kind in CLEARS} if kind and kind!='running' else None,
-                'start_pending':{'kind':pending['kind']} if pending else None,'state':state,'phase':'waiting' if armed else run['phase'] if run else 'idle','run_id':run['id'] if run else None,'reason':self.volatile_failure['reason'] if self.volatile_failure else run['reason'] if run else '',
+                'start_pending':{'kind':pending['kind']} if pending and not self._stop_dispatch_pending else None,'state':state,'phase':'waiting' if armed else run['phase'] if run else 'idle','run_id':run['id'] if run else None,'reason':self.volatile_failure['reason'] if self.volatile_failure else reason,
                 'restart_paused':bool(run and run['restart_paused']),'failure':diagnostic,'failure_durable':bool(diagnostic and not self.volatile_failure),'retry_help':RETRY_HELP if research_retry(run) and not self.volatile_failure else '',
                 'can_start':not bool(block),'start_block_reason':block,'can_stop':active and state!='Stopping','research':counts,'current':current,
                 'automatic_retry_enabled':armed,'next_retry_at':self.next_retry_at if armed else None,'research_pass':self._research_pass(run,self.live_checkpoint)}
@@ -421,6 +434,7 @@ class AutomaticProcessing:
             if server_closing or self._server_closing():raise ValueError('The local server is stopping or stopped. Start is unavailable.')
             if self.closed:raise ValueError('Automatic processing is closed')
             if self.volatile_failure:raise ValueError('Failure checkpoint could not be saved; automatic processing remains stopped')
+            if self._stop_dispatch_pending or self._stop_failed:raise ValueError('Automatic processing is still stopping. '+self._stop_reason())
             if self.thread and self.thread.is_alive():return self.status()
             run=self._run_row()
             scanner=getattr(self.inventory,'worker',None)
@@ -446,8 +460,14 @@ class AutomaticProcessing:
                     __import__('pause_state').clear(db,'automatic')
                 # Senua R-m1: one transaction with the busy retry _update has, for the new run and the continued one.
                 transaction(self.database,admit)
-                self._stop_generation+=1
-                self._stop_origin=None;self.stop_event.clear();self.start_pending=None;self._closing_run=False
+                with self._stop_request_lock:
+                    self._stop_generation+=1
+                    self._active_run_id=run['id']
+                    if self._stop_dispatch_pending:
+                        self._stop_origin='user';self.stop_event.set()
+                    else:
+                        self._stop_origin=None;self.stop_event.clear();self._stop_requested_at=None
+                self.start_pending=None;self._closing_run=False
                 self.restored_without_press=bool(restored)
             finally:pause_lock.release()
             self.thread=threading.Thread(target=self._work,args=(run['id'],),name='BooksArrangerAutomatic',daemon=False);self.thread.start()
@@ -582,6 +602,45 @@ class AutomaticProcessing:
                 self.start_pending={'kind':kind,**({'restored':True} if pending.get('restored') else {})} if kind in CLEARS else None
             self._changed()
             if kind not in CLEARS:return
+    def _stop_reason(self):
+        requested=self._stop_requested_at
+        if self._stop_failed or requested is not None and time.monotonic()-requested>=STOP_SLOW_SECONDS:
+            return STOP_RECOVERY
+        return STOP_REASON
+
+    def request_stop(self):
+        """Accept Stop without waiting on catalog, scanner, converter or status locks."""
+        with self._stop_request_lock:
+            if self.closed or self._server_closing():raise ValueError('The local server is stopping or stopped.')
+            worker=self.thread
+            halting=worker and worker.is_alive() and self.stop_event.is_set() and self._stop_origin=='user'
+            if not self._stop_dispatch_pending and (not halting or self._stop_failed):
+                self._stop_requested_at=time.monotonic();self._stop_dispatch_pending=True;self._stop_failed=False
+                self._stop_thread=threading.Thread(target=self._dispatch_stop,name='BooksArrangerStop',daemon=False)
+                try:self._stop_thread.start()
+                except BaseException:
+                    self._stop_dispatch_pending=False;self._stop_failed=True
+                    raise
+                if worker and worker.is_alive():
+                    # Signal the current provider even if saving the stop is
+                    # blocked. A concurrent Start shares this short lock when
+                    # it initializes its Stop event and must honor the press.
+                    self._stop_origin='user';self.stop_event.set()
+            return {'state':'Stopping','run_id':self._active_run_id,'reason':self._stop_reason(),
+                    'can_start':False,'can_stop':False,'start_block':{'kind':'stopping','clears':True},
+                    'start_block_reason':'Automatic processing is stopping.','automatic_retry_enabled':False}
+
+    def _dispatch_stop(self):
+        try:self.stop_work(origin='user')
+        except Exception as error:
+            with self._stop_request_lock:
+                self._stop_failed=True
+            # Keep the relevant checkpoint and let the normal Quit fence account for this work.
+            print('Books Arranger could not finish the automatic stop: '+type(error).__name__,file=sys.stderr,flush=True)
+        finally:
+            with self._stop_request_lock:self._stop_dispatch_pending=False
+            self._changed()
+
     def stop(self,force=False,origin=None):
         self.stop_work(force=force,origin=origin)
         return self.status()
@@ -591,12 +650,21 @@ class AutomaticProcessing:
             return self.status()
         return self.merge.pause()
 
+    def user_stop_in_progress(self):
+        worker=getattr(self,'thread',None)
+        return self._stop_dispatch_pending or bool(worker and worker.is_alive() and self.stop_event.is_set() and self._stop_origin=='user')
+
     def stop_work(self,force=False,origin=None):
         """Stop, Quit (not forced) and the app's own safety stops (disk full, working-file hold: forced). Each also ends
         a pending start (O12): a start the app or Sergei has just stopped must never come back by itself. The rows and
         the notice then read as after Cancel automatic start (RefusedRetry follow-up 4, section 1.4)."""
         origin=origin or ('closing' if self.closed else 'interrupted' if force else 'user')
+        if origin in ('closing','update') and self.user_stop_in_progress():
+            # The accepted user Stop owns this pause and is already tracked
+            # by the desktop close/update fence. Do not wait on its locks.
+            return True
         with self.lock:
+            if self._stop_dispatch_pending or self._stop_failed:origin='user'  # keep a prior user press paused across Quit/update
             cancelled=self.start_pending is not None;self.start_pending=None
             run=self._run_row()
             active=force or bool(run and run['state'] in ('Running','Stopping'))
@@ -635,16 +703,22 @@ class AutomaticProcessing:
                     pause=__import__('pause_state').record(db,'automatic',origin,'Automatic processing stopped')
                 elif not pause:pause=__import__('pause_state').record(db,'automatic','interrupted','Automatic processing stopped before completing its work')
             self.inventory.stop()
-            if origin in ('closing','update'):
-                getattr(self.merge,'pause_work',self.merge.pause)(origin=origin)
+            pause_work=getattr(self.merge,'pause_work',None)
+            if callable(pause_work):
+                pause_work(origin=origin or pause['origin'])
+            elif origin in ('closing','update'):
+                self.merge.pause(origin=origin)
             elif pause['origin']=='user':self.merge.pause()
             else:self.merge.pause(origin=pause['origin'])
     def close(self,timeout=30):
-        self.closed=True;thread=self.thread
+        with self.__dict__.setdefault('_stop_request_lock',threading.Lock()):
+            self.closed=True;thread=self.thread
+        deadline=time.monotonic()+timeout
         self.stop_work(force=bool(thread and thread.is_alive()))
-        if thread and thread is not threading.current_thread():
-            thread.join(timeout)
-            if thread.is_alive():raise TimeoutError('Automatic processing still closing at safe checkpoint')
+        for worker in (self._stop_thread,self.thread):
+            if worker and worker is not threading.current_thread() and worker.is_alive():
+                worker.join(max(0,deadline-time.monotonic()))
+                if worker.is_alive():raise TimeoutError('Automatic processing still closing at safe checkpoint')
     def _progress(self,title,source,stage):
         self.current={'title':title,'source':source,'stage':stage}
     def _name_first(self,candidates):
@@ -783,6 +857,7 @@ class AutomaticProcessing:
         (StartRefused 'closing' or 'stale'); for this worker that is a stop, so the run pauses with its work saved.
         Live 2026-10-23: a Start racing Quit recorded 'Books is closing' as an automatic-processing failure."""
         from audio_jobs import StartRefused
+        if self.stop_event.is_set():raise InterruptedError()
         try:
             if self.restored_without_press:self.merge.resume(pressed=False)
             else:self.merge.resume()
@@ -806,6 +881,7 @@ class AutomaticProcessing:
         row=None;identity=None;phase='unknown';research_failed=False;checkpoint={}
         try:
             run=self._run_row();checkpoint=json.loads(run['checkpoint']);phase=run['phase'];self.live_checkpoint=checkpoint
+            if self.stop_event.is_set():raise InterruptedError()
             if phase=='discovery':
                 # Existing queued jobs finish before a scan; never scan while encoding/cleanup runs.
                 if self._queue_to_resume():self._resume_queue()
@@ -1020,10 +1096,11 @@ class AutomaticProcessing:
             self.current=None;self.next_retry_at=None;self.live_checkpoint=None
             if isinstance(checkpoint,dict) and checkpoint.get('pending') is not None:self._take_requeued(checkpoint)  # saved, so continuing reaches them
             # Report Paused only after both scan and owned converter/cleanup have stopped.
-            self._pause_stopped(generation)
-            while self.inventory.worker and self.inventory.worker.is_alive():self.inventory.worker.join(.2)
-            while self._still_pausing():time.sleep(.2)
-            try:self._paused_checkpoint(id,checkpoint)
+            try:
+                self._pause_stopped(generation)
+                while self.inventory.worker and self.inventory.worker.is_alive():self.inventory.worker.join(.2)
+                while self._still_pausing():time.sleep(.2)
+                self._paused_checkpoint(id,checkpoint)
             except (OSError,sqlite3.Error) as error:self._failure(id,error,'pause',identity,row,False)
         except Exception as error:
             self._failure(id,error,phase,identity,row,research_failed)

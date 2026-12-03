@@ -361,7 +361,11 @@ class ActionQueue:
                 same=self.running
             # 0.30.0 item D: a join holds every part's row; a part's queued Retry or Repair is the join's to cancel.
             books = set(parts_of(pressed))
-            held = [item for item in self.items + ([self.running] if self.running is not None else [])
+            # The destination worker may hand the exact same book to its verified-move successor.
+            # An HTTP request or another thread still competes with the running destination press.
+            successor = self.running is not None and self.running['action']=='destination' and self.running['book_id']==book_id \
+                and action=='move' and bool(args.get('move_id')) and threading.current_thread() is self.thread
+            held = [item for item in self.items + ([self.running] if self.running is not None and not successor else [])
                     if item is not same and books & set(parts_of(item)) and not (action == 'join' and item['action'] in JOIN_CANCELS)]
             if held and not (same is not None and same['action'] == action):
                 raise ValueError('This book already has a queued action. Cancel it first.')  # one per row (Judy 1.1)
@@ -370,6 +374,8 @@ class ActionQueue:
                     raise ValueError('An approval with different choices is already queued or running for this book.')
                 if action == 'join' and same['args'] != args:
                     raise ValueError('This book already has a queued action. Cancel it first.')
+                if successor and same['args'] != args:
+                    raise ValueError('This folder choice already has a verified move queued.')
                 if receipt is not None:self.approval_receipts[key]=(book_id,action,expires,same['id'])
                 return self._answer(same)
             if same is not None:

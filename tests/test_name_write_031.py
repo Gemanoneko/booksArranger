@@ -50,7 +50,7 @@ from series_backfill import SeriesBackfill, encoded  # noqa: E402
 
 ENGLISH = 'White Nights Ghosts'
 ORDERED = 'Obukhova Lena'
-SHORT = ROOT / 'scratch' / 'nw'  # inside the worker's scratch: the only place the QA disposition owner removes files
+SHORT = Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT', ROOT / 'scratch')) / 'nw'
 
 
 def sha(path):
@@ -443,7 +443,7 @@ def child(spec_path, point):
             return result
         VerifiedFile.dispose = dispose
     from runtime_disposition_owners import support_dispositions
-    with support_dispositions(ROOT / 'scratch', [ROOT / 'scratch']):
+    with support_dispositions(SHORT.parent, [SHORT.parent]):
         writer.run_pass()
     os._exit(0)
 

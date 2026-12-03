@@ -15,7 +15,7 @@ import subprocess
 import functools
 import shutil
 
-from audio_jobs import AudioJobs, repair_record, StartRefused
+from audio_jobs import AudioJobs, repair_record, RetryRefused, StartRefused
 from audio_pipeline import create_private, publish, digest, fingerprint, Paused, PROFILE
 from native_io import DirectoryBoundary, ProtectedFiles, VerifiedFile, ordinary
 from review_backend import CandidateReviewService
@@ -54,10 +54,15 @@ LIST_REUSE_MAX=600.0 # Ruling 75a: the book list reuses the last status computat
 WORKING_RECHECK=20.0 # Seconds a classified working folder is reused while its listing is unchanged (it stats the originals).
 CHECK_REFRESH=10.0 # Seconds between status refreshes while the M4B check pass finishes checks (follow-up 2, section 3).
 _QUIET_LOCK=threading.Lock()
+RETAINED_ATTEMPT='Earlier working files are kept. This attempt can’t be retried or cleared.'
 
 
 class StatusUnavailable(RuntimeError):
     """Another thread's status computation did not finish within STATUS_WAIT; the poll reports status unavailable."""
+
+
+class StartOverRefused(RetryRefused):
+    """Start over was refused without refreshing the book in the request."""
 
 
 # Background re-verification of finished books shares one read budget, so the
@@ -790,6 +795,7 @@ class MergeService:
         # invalidates the status; they are saved, so a pass runs once per job, not per launch).
         threads=(getattr(jobs,'_thread',None),getattr(cleanup,'thread',None),
                  getattr(getattr(self,'automatic',None),'thread',None),getattr(getattr(self,'inventory',None),'worker',None),
+                 getattr(getattr(self,'automatic',None),'_stop_thread',None),
                  getattr(getattr(self,'publications',None),'_thread',None),
                  self.__dict__.get('_retry_all_thread'))
         return bool(any(thread is not None and thread.is_alive() for thread in threads) or getattr(jobs,'_resuming',False)
@@ -2173,6 +2179,7 @@ class MergeService:
         if not hasattr(self.jobs,'attention_summary'):return {}
         if getattr(getattr(self,'inventory',None),'database',None):self._load_repair_checks()
         summary=self.jobs.attention_summary(clear,self._space_ready,job_ids,retry and clear is not None,*((source_check,) if source_check is not None else ()))
+        self._project_fresh_restarts(summary)
         unchecked=[job_id for job_id,item in summary.items() if item.pop('repair_check',False)]
         if unchecked:self._check_repairs(unchecked)
         self._startover_facts(summary)
@@ -2197,14 +2204,61 @@ class MergeService:
             if job_id not in summary:summary[job_id]=item if retry else {key:value for key,value in item.items() if key!='keep'}
         return summary
 
+    def _fresh_conversion_review(self,db,parent,retained):
+        import book_restart,reacquire_sources
+        manifest=json.loads(parent['manifest'])
+        identity=manifest['candidate_id']
+        if (parent['state']!='needs attention' or parent['output'] or 'publication_intent' in json.loads(parent['journal'])
+                or any(key in manifest for key in ('replacement_id','replacement_parent_job_id','manual_conversion','task_kind'))
+                or book_restart.current_job(db,identity)!=parent['job_id']
+                or reacquire_sources.admission_hold(db,identity)
+                or book_restart._table(db,'source_cleanup') and db.execute('SELECT 1 FROM source_cleanup WHERE job_id=?',(parent['job_id'],)).fetchone()):
+            raise ValueError('The previous attempt cannot be used to start a new conversion.')
+        facts=book_restart.book(db,identity)
+        if not retained and (not facts or type(manifest['candidate_revision']) is not int
+                             or facts['revision']<=manifest['candidate_revision'] or not self.jobs._retry_shape(db,dict(parent))):
+            raise ValueError('This job no longer qualifies for a new conversion from a later review.')
+        if not facts or not facts['review'] or not all(facts['context'].get(key) is True for key in ('metadata_approved','source_coverage_confirmed','order_confirmed')):
+            raise ValueError('In Manual review, approve the current metadata and save the track review to start a new conversion.')
+        return facts
+
+    def _project_fresh_restarts(self,summary):
+        from storage_relocation_native import retained_job_ids
+        from m4b_readmission import FRESH_CONVERSION
+        database=getattr(getattr(self,'inventory',None),'database',None)
+        if not database:return
+        retained=summary.keys() & retained_job_ids(database)
+        wanted=retained | {job_id for job_id,item in summary.items() if item.get('retry_review_changed')}
+        if not wanted:return
+        with connect(database) as db:
+            for job_id in wanted:
+                item=summary[job_id]
+                if item.get('group')=='reacquire':continue
+                kept={key:item[key] for key in ('originals_untouched','readmission') if key in item}
+                request=kept.get('readmission',{})
+                item.clear();item.update(kept,group='other',cause='retained' if job_id in retained else 'review_changed')
+                try:
+                    parent=db.execute('SELECT * FROM audio_jobs WHERE job_id=?',(job_id,)).fetchone()
+                    if not parent:raise ValueError('The previous attempt is unavailable.')
+                    self._fresh_conversion_review(db,parent,job_id in retained)
+                    if request.get('state') in ('queued','admitted'):
+                        raise ValueError('A request is already saved for this book.')
+                except ValueError as error:
+                    restart={'allowed':False,'reason':str(error)}
+                else:
+                    restart={'allowed':True,'reason':''}
+                if request.get('kind')==FRESH_CONVERSION and request.get('state')=='refused':
+                    restart['refusal']=request['reason']
+                item['retained_restart' if job_id in retained else 'fresh_review']=restart
+
     def _startover_facts(self,summary):
         """A current source_changed refusal (fix 'review') offers Start over (RefusedRetry follow-ups 2-4): 'startover'
         is what automatic processing will do with the book once the job is set aside, 'automatic' or 'manual_draft' (it
         holds a book with a saved review), the same read-only test the pass runs; 'release_ok' is true when the combined
         "Start over and let the app handle it" applies (one included .m4b, a saved review, no editing lease now)."""
-        wanted=[job_id for job_id,item in summary.items() if isinstance(item.get('readmission'),dict) and item['readmission'].get('state')=='refused'
+        wanted=[job_id for job_id,item in summary.items() if not (item.get('retained_restart') or item.get('fresh_review')) and (isinstance(item.get('readmission'),dict) and item['readmission'].get('state')=='refused'
                 and item['readmission'].get('cause')=='source_changed' and item['readmission'].get('stale') is not True
-                or isinstance(item.get('source_changed'),dict)]  # ruling 75b: the frozen source no longer matches the file on disk
+                or isinstance(item.get('source_changed'),dict))]  # ruling 75b: the frozen source no longer matches the file on disk
         database=getattr(getattr(self,'inventory',None),'database',None)
         if not wanted or not database:return
         import book_restart
@@ -2228,12 +2282,18 @@ class MergeService:
     RELEASE_BUSY='Let the app handle it queued. It runs when the app is free.'
     RELEASE_REFUSED='Books Arranger is closing. Let the app handle it after it restarts.'
 
-    def _restart_locks(self):
+    def _restart_locks(self, nonblocking=False):
         """The review and grouping locks every review write takes (a save, the automatic approval)."""
         stack=contextlib.ExitStack()
-        for lock in (getattr(getattr(self,'reviews',None),'lock',None),getattr(getattr(self,'inventory',None),'group_lock',None)):
-            if lock is not None:stack.enter_context(lock)
-        return stack
+        with stack:
+            for lock in (getattr(getattr(self,'reviews',None),'lock',None),getattr(getattr(self,'inventory',None),'group_lock',None)):
+                if lock is None:continue
+                if nonblocking:
+                    if not lock.acquire(blocking=False):raise StartOverRefused(self.STARTOVER_BUSY,'busy')
+                    stack.callback(lock.release)
+                else:
+                    stack.enter_context(lock)
+            return stack.pop_all()
 
     def start_over(self,library,identity,revision,job_id,discard_review=False,server_closing=False):
         """Start over (Sergei, 2026-10-19): set a stuck job aside and send the book back to automatic processing, which
@@ -2245,21 +2305,35 @@ class MergeService:
         book's revision in one transaction. The job row, its journal and its working files are kept. discard_review
         (O13, "Start over and let the app handle it") also discards the saved review in the same transaction: all or
         nothing. RetryRefused (typed cause) means nothing changed."""
-        self._reacquire_admission(identity=identity)
         import book_restart,m4b_readmission
-        from audio_jobs import RetryRefused,RETRY_BOOK_CHANGED,CURRENT
-        from sqlite_retry import transaction
+        import reacquire_sources
+        from audio_jobs import RETRY_BOOK_CHANGED
+        from storage_relocation_native import retained_job
         if library!='Audiobooks':raise ValueError('Audiobook operations apply only to Audiobooks')
         refused=self.STARTOVER_NOTHING if discard_review else self.STARTOVER_REFUSED
-        if self.draining:raise RetryRefused(refused,'closing')
+        if self.draining:raise StartOverRefused(refused,'closing')
+        database=self.inventory.database
+        try:
+            with self._restart_locks(nonblocking=True),connect(database,timeout=0) as db:
+                reacquire_sources.require_admission(db,identity)
+                current=db.execute('SELECT * FROM audio_jobs WHERE job_id=?',(job_id,)).fetchone()
+                facts=book_restart.book(db,identity)
+                if (not current or current['state']!='needs attention' or current['output']
+                        or json.loads(current['manifest']).get('candidate_id')!=identity
+                        or 'publication_intent' in json.loads(current['journal'])
+                        or not facts or facts['revision']!=revision or book_restart.current_job(db,identity)!=job_id):
+                    raise StartOverRefused(RETRY_BOOK_CHANGED,'changed')
+                row=dict(current)
+                prior=m4b_readmission.describe(db,job_id)
+                if prior and prior['parent_job_id']==job_id and prior['state'] in ('queued','admitted'):
+                    raise StartOverRefused(RETRY_BOOK_CHANGED,'changed')
+        except sqlite3.Error:raise StartOverRefused(self.STARTOVER_BUSY,'busy') from None
+        if retained_job(database,job_id):raise StartOverRefused(RETAINED_ATTEMPT,'working_files')
         # Ruling 75b: the press opens each frozen source again (source_check='fresh'); a file that is there and differs from what
         # the job froze is the other way a stopped job qualifies, beside a current "review changed" refusal.
         entry=self.attention_summary([job_id],source_check='fresh').get(job_id)
-        if not entry or entry.get('startover') not in ('automatic','manual_draft'):raise RetryRefused(RETRY_BOOK_CHANGED,'changed')
+        if not entry or entry.get('startover') not in ('automatic','manual_draft'):raise StartOverRefused(RETRY_BOOK_CHANGED,'changed')
         changed=isinstance(entry.get('source_changed'),dict)
-        rows=self.jobs._rows('SELECT * FROM audio_jobs WHERE job_id=?',(job_id,))
-        if not rows or json.loads(rows[0]['manifest']).get('candidate_id')!=identity:raise RetryRefused(RETRY_BOOK_CHANGED,'changed')
-        row=rows[0]
         def write(db):
             import reacquire_sources
             reacquire_sources.require_admission(db,identity)
@@ -2269,6 +2343,8 @@ class MergeService:
                 raise book_restart.Changed('Job changed')
             if book_restart.current_job(db,identity)!=job_id:raise book_restart.Changed('Newer work')
             refusal=m4b_readmission.describe(db,job_id)
+            if refusal and refusal['parent_job_id']==job_id and refusal['state'] in ('queued','admitted'):
+                raise book_restart.Changed('Readmission changed')
             refused=bool(refusal and refusal.get('state')=='refused' and refusal.get('cause')=='source_changed' and refusal.get('stale') is not True)
             if not refused and changed:
                 # The changed-file offer, checked again inside the transaction: the originals are still the job's (no
@@ -2290,11 +2366,42 @@ class MergeService:
             book_restart.reset_automatic(db,identity,current_revision,facts['fingerprint'],refresh=returned)
             book_restart.mark(db,identity,'start_over',job_id)
         try:
-            with self._restart_locks():transaction(self.inventory.database,write)
-        except book_restart.Editing:raise RetryRefused(self.EDITING,'editing') from None
-        except book_restart.Changed:raise RetryRefused(RETRY_BOOK_CHANGED,'changed') from None
-        except sqlite3.Error:raise RetryRefused(self.STARTOVER_BUSY,'busy') from None
+            with self._restart_locks(nonblocking=True),connect(database,timeout=0) as db:
+                db.execute('BEGIN IMMEDIATE')
+                write(db)
+        except book_restart.Editing:raise StartOverRefused(self.EDITING,'editing') from None
+        except book_restart.Changed:raise StartOverRefused(RETRY_BOOK_CHANGED,'changed') from None
+        except sqlite3.Error:raise StartOverRefused(self.STARTOVER_BUSY,'busy') from None
         return self._after_restart(identity,server_closing)|{'set_aside':True,'released':bool(discard_review),'job_id':job_id}
+
+    def start_new_conversion(self,library,identity,revision,job_id,server_closing=False):
+        """Store an explicit fresh conversion request. The audio queue alone runs its verification."""
+        import m4b_readmission
+        from audio_jobs import RETRY_BOOK_CHANGED
+        from storage_relocation_native import retained_job
+        if library!='Audiobooks':raise ValueError('Audiobook operations apply only to Audiobooks')
+        if self.draining or server_closing:
+            raise StartOverRefused('Books Arranger is closing. Start a new conversion after it restarts.','closing')
+        database=self.inventory.database
+        retained=retained_job(database,job_id)
+        try:
+            with connect(database,timeout=0) as db:
+                db.execute('BEGIN IMMEDIATE')
+                parent=db.execute('SELECT * FROM audio_jobs WHERE job_id=?',(job_id,)).fetchone()
+                if not parent or json.loads(parent['manifest']).get('candidate_id')!=identity:
+                    raise StartOverRefused(RETRY_BOOK_CHANGED,'changed')
+                try:facts=self._fresh_conversion_review(db,parent,retained)
+                except ValueError as error:raise StartOverRefused(str(error),'review_required') from None
+                if facts['revision']!=revision:raise StartOverRefused(RETRY_BOOK_CHANGED,'changed')
+                existing=m4b_readmission.describe(db,job_id)
+                if existing and existing['state'] in ('queued','admitted'):
+                    request=m4b_readmission.fresh_request(db,job_id)
+                    if not request or request[1:]!=(revision,retained):
+                        raise StartOverRefused('A request is already saved for an earlier attempt or review.','changed')
+                answer=m4b_readmission.request(db,job_id,m4b_readmission.FRESH_CONVERSION,time.time(),revision=revision,retained=retained)
+            self.invalidate_status()
+            return answer
+        except sqlite3.Error:raise StartOverRefused('The catalog is busy. Try starting a new conversion again.','busy') from None
 
     def _after_restart(self,identity,server_closing=False):
         """Put the book back on the pass and start it; the answer carries the outcome and the refreshed row."""
@@ -2604,6 +2711,16 @@ class MergeService:
         if library!='Audiobooks':raise ValueError('Audiobook operations apply only to Audiobooks')
         if self.inventory.worker and self.inventory.worker.is_alive():raise RetryRefused(RETRY_SCANNING)
         if self.draining:raise RetryRefused(RETRY_CLOSING)
+        from audio_jobs import RETRY_NEW_REVIEW
+        from storage_relocation_native import retained_job
+        if retained_job(self.inventory.database,job_id):raise StartOverRefused(RETAINED_ATTEMPT,'working_files')
+        with self.jobs._db() as db:
+            parent=db.execute('SELECT * FROM audio_jobs WHERE job_id=?',(job_id,)).fetchone()
+            shape=self.jobs._retry_shape(db,dict(parent)) if parent else None
+            if shape and shape['candidate_id']==identity:
+                group=db.execute('SELECT revision FROM book_groups WHERE id=?',(identity,)).fetchone()
+                if group and group[0]!=shape['candidate_revision']:
+                    raise StartOverRefused(RETRY_NEW_REVIEW,'review_required')
         repeat=self._already_accepted(job_id,identity)
         if repeat is not None:return repeat
         recovery=getattr(self,'producer_recovery',None)
@@ -3565,7 +3682,9 @@ class MergeService:
             with self.jobs._db() as db:
                 value=m4b_readmission.describe(db,job_id)
                 if value and (value.get('state')=='admitted' or checking.get('state')=='checking' and checking.get('job_id') in (value.get('parent_job_id'),job_id)):
-                    raise RetryRefused('Too late to cancel: the %s has already started.'%value.get('kind','retry'),self.WITHDRAW_STARTED)
+                    kind=value.get('kind','retry')
+                    noun='new conversion check' if kind==m4b_readmission.FRESH_CONVERSION else kind
+                    raise RetryRefused('Too late to cancel: the %s has already started.'%noun,self.WITHDRAW_STARTED)
                 if not value or not value.get('queued_next') or value.get('state')!='queued':raise RetryRefused(RETRY_BOOK_CHANGED)
                 m4b_readmission.withdraw(db,value['parent_job_id'],time.time())
         self.__dict__.pop('_needs_cache',None)
@@ -5205,6 +5324,8 @@ class MergeService:
         if self.inventory.worker and self.inventory.worker.is_alive():return {'defer':True,'reason':'Retry checks are waiting for the library scan to finish.'}  # after the scan
         parent=next(iter(self.jobs._rows('SELECT * FROM audio_jobs WHERE job_id=?',(parent_job_id,))),None)
         if not parent:return {'requeued':False,'reason':'The failed book is no longer in the queue.','cause':'unknown'}
+        from m4b_readmission import FRESH_CONVERSION
+        if kind==FRESH_CONVERSION:return self._admit_fresh_conversion(parent)
         if kind=='retry':
             capability=self.producer_recovery.status(parent_job_id)
             if capability['state'] in {'ready','isolated_retained'}:return self._admit_new_retry(parent,recovery=True)
@@ -5215,6 +5336,31 @@ class MergeService:
             if container_fix_retry(parent) or not failed_m4b_retry.eligible(parent):return self._admit_new_retry(parent)
             return self._retry_preserved_m4b(parent,time.time(),in_worker=True)
         return self._repair_damaged_m4b(parent,time.time(),in_worker=True)
+
+    def _admit_fresh_conversion(self,parent):
+        import m4b_readmission,retry_intent
+        from storage_relocation_native import retained_job
+        database=self.inventory.database
+        parent_id=parent['job_id']
+        try:
+            with self._review_boundary(),connect(database) as db:
+                request=m4b_readmission.fresh_request(db,parent_id)
+                if not request or request[2]!=retained_job(database,parent_id):
+                    raise ValueError('The previous attempt changed after the request')
+                facts=self._fresh_conversion_review(db,parent,request[2])
+                if request[1]!=facts['revision']:raise ValueError('The current review changed after the request')
+                if not request[2]:self.working.admission_clear(parent)
+                identity,revision=facts['id'],facts['revision']
+                context=db.execute('SELECT revision,data FROM candidate_context WHERE id=?',(identity,)).fetchone()
+                fresh=self.reviews.build_manifest('Audiobooks',identity,revision,allow_existing_job=True,stop=self.jobs._stop)
+                self._cleanup_binding(db,fresh)
+                fresh=retry_intent.bind_fresh_conversion(parent,fresh)
+                self._destination_preflight(fresh)
+                if self.draining or self.jobs._stop.is_set():raise InterruptedError('New conversion verification paused')
+                child=self.jobs.enqueue(fresh,retry_context=(parent,(revision,facts['fingerprint']),tuple(context),None,request))
+                return {'requeued':True,'job_id':child}
+        except InterruptedError:raise
+        except (ValueError,OSError) as error:return {'requeued':False,'reason':str(error),'cause':'source_changed'}
 
     def retry_automatic_job(self,job_id,now,resume=True):
         """resume=False: Retry all admits every book first and starts the queue once, after its loop."""
@@ -5425,6 +5571,8 @@ class MergeService:
         part of it: verified disposal stops at the first file it cannot prove). Originals are never touched."""
         from audio_jobs import RetryRefused,RETRY_BOOK_CHANGED,CURRENT
         if library!='Audiobooks':raise ValueError('Audiobook operations apply only to Audiobooks')
+        from storage_relocation_native import retained_job
+        if retained_job(self.inventory.database,job_id):raise StartOverRefused(RETAINED_ATTEMPT,'working_files')
         rows=self.jobs._rows('SELECT * FROM audio_jobs WHERE job_id=?',(job_id,))
         if not rows or rows[0]['state']!='needs attention' or rows[0]['output'] or json.loads(rows[0]['manifest']).get('candidate_id')!=identity:
             raise RetryRefused(RETRY_BOOK_CHANGED,'changed')
@@ -6132,7 +6280,7 @@ class MergeService:
             return False
         return {'missing':True,'recorded':str(old),'gone_from':proof,'searched':str(root)}
 
-    def _relink_matches(self, root, paths, old, effective, known, native, stop=None, pace=None):
+    def _relink_matches(self, root, paths, old, effective, known, native, stop=None, pace=None, *, strict=False):
         """The files among paths (its name, or its size and file ID, under root) that are this book: a regular file of its
         size with the file ID recorded for it (os.stat's, as verified_outputs keeps it, and the native identity when the
         record has one), then on a held handle in a checked folder chain: one link, the size, the full SHA-256."""
@@ -6154,7 +6302,9 @@ class MergeService:
                                   'parent_identity':[list(item) for item in boundary.identities],'identity':list(facts['identity']),
                                   'stat_identity':file_identity(final)})
             except InterruptedError:raise
-            except (OSError,ValueError):continue  # unreadable or changed meanwhile: not this book
+            except (OSError,ValueError):
+                if strict:raise ValueError('A possible audiobook copy could not be checked.') from None
+                continue  # the automatic check leaves unreadable files where they are
         return found
 
     def _output_files(self, root, stop=None, fresh=False):
@@ -6859,7 +7009,109 @@ class MergeService:
         output_root=getattr(self.inventory,'output_root',None)
         return output_root if output_root and destination_overrides.inside(folder,output_root) else folder
 
-    def destination_choose(self,id,revision,folder):
+    def _move_start(self,job_id,kind,start,relink):
+        """Use a present receipt as before, or verify an absent publication before planning a move."""
+        import destination_overrides
+        try:
+            os.lstat(start['final_path'])
+            return start
+        except FileNotFoundError as error:
+            if getattr(error,'winerror',None) not in (None,2,3):
+                raise destination_overrides.Refused('source_missing','The recorded audiobook location is unavailable.') from None
+        except OSError:
+            raise destination_overrides.Refused('source_missing','The recorded audiobook location is unavailable.') from None
+        if not relink:
+            raise destination_overrides.Refused('relink_required','Check the audiobook’s current location before moving it.')
+        try:
+            return self._relink_move_source(job_id,kind,start)
+        except (ValueError,OSError,KeyError,TypeError,sqlite3.Error) as error:
+            raise destination_overrides.Refused('relink_unverified',str(error) or 'The audiobook’s current location could not be verified.') from None
+
+    def _relink_move_source(self,job_id,kind,start):
+        """An explicit move can use a unique complete content match when legacy receipts have no file ID."""
+        import book_move,finished_removal
+        if kind!='base' or self._removal_hold(job_id):
+            raise ValueError('The audiobook’s current location cannot be changed while its records are held.')
+        with connect(self.inventory.database) as db:
+            job=db.execute("SELECT manifest,output FROM audio_jobs WHERE job_id=? AND state='completed'",(job_id,)).fetchone()
+        if not job or not job['output']:
+            raise ValueError('The audiobook has no completed publication.')
+        original=json.loads(job['output'])
+        effective,envelope=self.publication_bindings.current(original,kind)
+        if original.get('job_id')!=job_id or book_move.location(effective)!=start or not original.get('validation',{}).get('passed'):
+            raise ValueError('The audiobook’s publication changed before its location could be checked.')
+        old,old_root=ordinary(start['final_path']),ordinary(start['root'])
+        stop=self.__dict__.get('_retention_stop')
+        missing_from=self._absence_proof(old_root,old,stop)
+        if not missing_from:
+            raise ValueError('The recorded location could not be checked for absence.')
+        output_root=getattr(self.inventory,'output_root',None)
+        if not output_root:raise ValueError('Choose the sorted library before checking the audiobook’s location.')
+        root=ordinary(output_root)
+        self._require_sorted(root)
+        index,complete=self._output_files(root,stop,fresh=True)
+        if not complete:
+            raise ValueError('The sorted library could not be checked completely.')
+        names,sized=self._namesakes(index,old,start['size'])
+        known=self._known_identity(old,start['sha256'])
+        native=start.get('identity')
+        if known or native:
+            renamed=self._with_recorded_id(sized,known,native,stop)
+            if renamed is None:
+                raise ValueError('A possible copy could not be checked.')
+            paths=names+renamed
+        else:
+            # For a historical receipt without identity, the name narrows the positive match only.
+            # Read every same-size publication candidate so an identical second copy cannot be selected.
+            paths=list(index['sizes'].get(start['size'],())) if names else []
+        matches=self._relink_matches(root,paths,old,start,known,native,stop,strict=True)
+        if len(matches)!=1 or not (known or native or self._name_key(matches[0]['final_path'])==self._name_key(old)):
+            raise ValueError('The sorted library does not contain one uniquely verified copy of the audiobook.')
+        found=matches[0];stat_identity=found.pop('stat_identity');target=ordinary(found['final_path'])
+        with DirectoryBoundary(old_root,ordinary(missing_from)) as previous, \
+             DirectoryBoundary(root,target.parent) as current,VerifiedFile(target) as held:
+            # Hold the selected file and the nearest reachable old ancestor through the catalog update.
+            ancestor=[list(item) for item in previous.identities]
+            if ancestor!=(start.get('parent_identity') or [])[:len(ancestor)] or self._absence_proof(old_root,old,stop)!=missing_from:
+                raise ValueError('The recorded audiobook location changed during verification.')
+            facts=held.facts();checksum=hashlib.sha256()
+            for block in held.chunks():
+                if stop is not None and stop.is_set():raise InterruptedError('Audiobook location check stopped.')
+                checksum.update(block)
+            if list(facts['identity'])!=found['identity'] or facts['links']!=1 or facts['size']!=found['size'] \
+                    or checksum.hexdigest()!=found['sha256'] or [list(item) for item in current.identities]!=found['parent_identity']:
+                raise ValueError('The audiobook found in the sorted library changed during verification.')
+            self._require_sorted(target)
+            if self._absence_proof(old_root,old,stop)!=missing_from:
+                raise ValueError('The recorded audiobook location changed during verification.')
+            with connect(self.inventory.database) as db:
+                db.execute('BEGIN IMMEDIATE')
+                latest=db.execute("SELECT manifest,output FROM audio_jobs WHERE job_id=? AND state='completed'",(job_id,)).fetchone()
+                if latest is None or tuple(latest)!=tuple(job) or not self.publication_bindings.guard(db,original,envelope,kind,require_transaction=True) \
+                        or finished_removal.blocked(db,job_id):
+                    raise ValueError('The audiobook’s publication changed before its location could be saved.')
+                if self._relink_path_claimed(db,job_id,target):
+                    raise ValueError('The audiobook in the sorted library belongs to another recorded publication.')
+                previous.revalidate();current.revalidate()
+                keys=(['name'] if self._name_key(target)==self._name_key(old) else [])+(['file_id'] if known or native else [])+['size','sha256']
+                book_move.found(db,job_id=job_id,kind=kind,candidate_id=json.loads(job['manifest'])['candidate_id'],start=start,final=found,
+                                proof={'found':{'matched':keys,'searched':str(root),'explicit_move':True}})
+        self._remember_identity(dict(found,job_id=job_id),stat_identity)
+        return book_move.location(found)
+
+    @staticmethod
+    def _relink_path_claimed(db,job_id,path):
+        """An identical file already claimed by another publication is not an unbound move candidate."""
+        import book_move
+        key=book_move.key(path)
+        queries={'audio_jobs':"SELECT json_extract(output,'$.final_path') FROM audio_jobs WHERE job_id!=? AND output IS NOT NULL",
+                 'owned_artifacts':"SELECT path FROM owned_artifacts WHERE job_id!=?",
+                 'book_moves':"SELECT target_path FROM book_moves WHERE job_id!=? AND state NOT IN ('failed','cancelled')",
+                 'output_relocations':"SELECT planned_destination FROM output_relocations WHERE job_id!=?"}
+        tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return any(value and book_move.key(value)==key for name,sql in queries.items() if name in tables for value, in db.execute(sql,(job_id,)))
+
+    def destination_choose(self,id,revision,folder,*,relink=True):
         """Choose folder... (folder, from the picker) or Use computed folder (None) on one book. Not finished: the choice
         is saved, nothing is approved or queued (71j). Finished: the choice is saved and the audiobook's move is queued
         (never a conversion). Returns {'outcome': saved | cleared | move_queued | unchanged, 'destination_override',
@@ -6876,6 +7128,7 @@ class MergeService:
         try:start=self._publication_location(job_id,finished[1]) if finished else None
         except (ValueError,OSError,KeyError):raise destination_overrides.Refused('source_missing',"The audiobook isn't where the app expects it. Nothing was moved.") from None
         if folder is None:
+            if finished:start=self._move_start(job_id,finished[1],start,relink)
             with connect(self.inventory.database) as db:destination_overrides.retract(db,book_key=book_key,job_id=job_id)
             self._destination_changed()
             if not finished:return self._destination_answer(id,'cleared')
@@ -6886,6 +7139,10 @@ class MergeService:
         data_dir=str(Path(self.inventory.database).parent)
         chosen,identity=destination_overrides.validate(folder,sources=self._all_source_roots(),data_dir=data_dir,name=name,probe=self.folder_probe)
         if destination_overrides.inside(chosen,str(self.cache_dir)):raise destination_overrides.Refused('unsafe','That folder belongs to the app. Choose another folder.')
+        if finished:
+            start=self._move_start(job_id,finished[1],start,relink)
+            if len(os.path.join(chosen,os.path.basename(start['final_path'])))>destination_overrides.MAX_PATH:
+                raise destination_overrides.Refused('not_writable',"That folder's path is too long for this book's file name. Choose a shorter folder.")
         with connect(self.inventory.database) as db:
             saved=destination_overrides.choose(db,folder=chosen,identity=identity,book_key=book_key,candidate_id=id,job_id=job_id)
         self._destination_changed()
@@ -7370,7 +7627,8 @@ class MergeService:
     def destination_view(self,rows):
         """Every shown list row: destination_override, output and move (Judy's 0.23.1 spec, sections 15-18). Catalog and
         page facts only; no file is opened."""
-        import destination_overrides,entered_names,book_move
+        import destination_overrides,entered_names,book_move,publication_reuse
+        from series_backfill import SeriesBackfill
         if not rows:return
         ids=[r['id'] for r in rows if r.get('id')]
         output_root=getattr(self.inventory,'output_root',None)
@@ -7380,11 +7638,18 @@ class MergeService:
                 moves=book_move.latest(db,ids)
                 relinks=book_move.relinks(db,ids)  # 0.31.1: each book's last find after a move by hand (its Technical details)
                 completed={}
+                moved_jobs=set()
+                corrections={}
                 if ids and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_jobs'").fetchone():
                     marks=','.join('?' for _ in ids)
                     aside=' AND job_id NOT IN (SELECT job_id FROM audio_job_set_aside)' if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_job_set_aside'").fetchone() else ''
-                    for job_id,candidate,manifest in db.execute("SELECT job_id,json_extract(manifest,'$.candidate_id'),manifest FROM audio_jobs WHERE state='completed' AND json_extract(manifest,'$.candidate_id') IN (%s)%s ORDER BY created,job_id"%(marks,aside),ids):
-                        completed[candidate]=(job_id,manifest)
+                    for job_id,candidate,manifest,recorded_path in db.execute("SELECT job_id,json_extract(manifest,'$.candidate_id'),manifest,json_extract(output,'$.final_path') FROM audio_jobs WHERE state='completed' AND json_extract(manifest,'$.candidate_id') IN (%s)%s ORDER BY created,job_id"%(marks,aside),ids):
+                        completed[candidate]=(job_id,manifest,recorded_path)
+                    if book_move.have(db):
+                        moved_jobs={item[0] for item in db.execute("SELECT DISTINCT job_id FROM book_moves WHERE state NOT IN ('failed','cancelled') AND candidate_id IN (%s)"%marks,ids)}
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='series_backfill'").fetchone():
+                        corrections={item[0]:(item[1],item[2]) for item in db.execute(
+                            "SELECT job_id,state,reason FROM series_backfill WHERE json_extract(record,'$.operator_plan.candidate_id') IN (%s)"%marks,ids)}
             records=self._override_rows()
             lives={}
             for row in rows:
@@ -7393,6 +7658,7 @@ class MergeService:
         except sqlite3.Error:
             for row in rows:row.setdefault('destination_override',None);row.setdefault('move',None);row.setdefault('output',None);row.setdefault('relinked',None)
             return
+        retained=None
         for row in rows:
             current=row.get('current_audiobook') or {}
             output=None
@@ -7411,13 +7677,29 @@ class MergeService:
                 target=move['target'];row['output']={'path':self._shown_path(target,output_root),'absolute':target,'folder':os.path.dirname(target)}
                 row['audiobook_ready']=True
             live=lives.get(row.get('id'))
-            if not live or not live.get('folder'):
-                row['destination_override']=None;continue
-            folder=live['folder'];job=completed.get(row.get('id'))
+            job=completed.get(row.get('id'))
             manifest=None
             if job:
                 try:manifest=json.loads(job[1])
-                except (TypeError,ValueError):manifest=None
+                except (TypeError,ValueError):pass
+            row['finished_correction']=None
+            row['recorded_audiobook_location']=None
+            if job and manifest and not publication_reuse.task(manifest) and not (manifest.get('replacement_id') or manifest.get('replacement_parent_job_id')):
+                if retained is None:
+                    from storage_relocation_native import retained_job_ids
+                    retained=retained_job_ids(self.inventory.database)
+                if job[0] not in retained:
+                    if output and current.get('kind')=='original' and current.get('publication_id')==job[0] and not live and job[0] not in moved_jobs:
+                        row['finished_correction']=SeriesBackfill.operator_fields(manifest)
+                        if row['finished_correction'] is not None and job[0] in corrections:
+                            state,reason=corrections[job[0]]
+                            row['finished_correction'].update(state=state,reason=reason)
+                    if not row['output'] and current.get('state') in ('verifying','unavailable') and job[2]:
+                        recorded=(((found or {}).get('final') or {}).get('final_path') if job[0]==(found or {}).get('job_id') else None) or job[2]
+                        row['recorded_audiobook_location']={'path':self._shown_path(recorded,output_root),'absolute':recorded}
+            if not live or not live.get('folder'):
+                row['destination_override']=None;continue
+            folder=live['folder']
             computed=self._computed_destination(row,manifest) if manifest is not None else self._computed_destination(row)
             outside=not (output_root and destination_overrides.inside(folder,output_root))
             row['destination_override']={'folder':folder,'computed_folder':self._shown_path(os.path.dirname(computed),output_root) if computed else '',

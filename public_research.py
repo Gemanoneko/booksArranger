@@ -8,6 +8,8 @@ from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
 import http.client
+import io
+import select
 import ssl
 import sqlite3
 import ipaddress
@@ -234,37 +236,74 @@ def transport(url,timeout,max_bytes,stop=None):
     p=urllib.parse.urlsplit(allowed_url(url));deadline=time.monotonic()+timeout
     addresses=_resolve(p.hostname,deadline,stop)
     if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):raise ValueError('Public source address unavailable')
+    def remaining():
+        if stop is not None and stop.is_set():raise InterruptedError('Automatic public research paused')
+        left=deadline-time.monotonic()
+        if left<=0:raise TimeoutError('Public request deadline reached')
+        return left
+
+    def tls_io(sock,operation,*args,writing=False):
+        """Progress one nonblocking TLS operation within the shared request deadline."""
+        while True:
+            wait=remaining()
+            try:return operation(*args)
+            except ssl.SSLWantReadError:write_ready=False
+            except ssl.SSLWantWriteError:write_ready=True
+            except BlockingIOError:write_ready=writing
+            select.select([] if write_ready else [sock],[sock] if write_ready else [],[],min(.05,wait) if stop is not None else wait)
+
+    class DeadlineSocket:
+        """The HTTP parser uses the deadline even while waiting inside a header line."""
+        def __init__(self,sock):self.sock=sock
+        def sendall(self,data):
+            pending=memoryview(data)
+            while pending:
+                sent=tls_io(self.sock,self.sock.send,pending,writing=True)
+                if not sent:raise ConnectionError('Public request socket closed')
+                pending=pending[sent:]
+        def makefile(self,mode):
+            sock=self.sock
+            # The HTTP connection may close before a Connection: close body
+            # is read. Keep its normal socket-file lease until the response closes.
+            lease=sock.makefile(mode,buffering=0)
+            class Reader(io.RawIOBase):
+                def readable(self):return True
+                def readinto(self,buf):return tls_io(sock,sock.recv_into,buf)
+                def close(self):
+                    try:lease.close()
+                    finally:super().close()
+            return io.BufferedReader(Reader())
+        def close(self):self.sock.close()
+
     class PinnedHTTPS(http.client.HTTPSConnection):
         def connect(self):
-            remaining=deadline-time.monotonic()
-            if remaining<=0:raise TimeoutError('Public request deadline reached')
             family,kind,protocol,_,address=addresses[0]
-            native=socket.socket(family,kind,protocol)
+            native=socket.socket(family,kind,protocol);tls=None
             try:
-                native.settimeout(remaining);native.connect(address)
-                native.settimeout(max(.001,deadline-time.monotonic()))
-                self.sock=self._context.wrap_socket(native,server_hostname=self.host)
-            except BaseException:native.close();raise
-    connection=PinnedHTTPS(p.hostname,443,timeout=max(.001,deadline-time.monotonic()),context=ssl.create_default_context())
+                native.settimeout(remaining());native.connect(address)
+                tls=self._context.wrap_socket(native,server_hostname=self.host,do_handshake_on_connect=False)
+                tls.setblocking(False);tls_io(tls,tls.do_handshake)
+                self.sock=DeadlineSocket(tls)
+            except BaseException:
+                if tls is not None:tls.close()
+                native.close();raise
+    connection=PinnedHTTPS(p.hostname,443,timeout=remaining(),context=ssl.create_default_context())
     response=None
     try:
         connection.request('GET',urllib.parse.urlunsplit(('', '',p.path or '/',p.query,'')),headers={'User-Agent':USER_AGENT,'Accept':'application/json,text/html;q=0.9,image/jpeg;q=0.8','Connection':'close'})
-        remaining=deadline-time.monotonic()
-        if remaining<=0:raise TimeoutError('Public request deadline reached')
-        connection.sock.settimeout(remaining)
         response=connection.getresponse()
         if response.status!=200:raise urllib.error.HTTPError(url,response.status,'Public source unavailable',response.headers,None)
         raw=bytearray()
         while response.fp is not None:
-            remaining=deadline-time.monotonic()
-            if remaining<=0:raise TimeoutError('Public request deadline reached')
-            # HTTPResponse owns the same socket after Connection:close detaches it.
-            response.fp.raw._sock.settimeout(remaining)
             block=response.read1(min(65536,max_bytes+1-len(raw)))
             if not block:break
             raw.extend(block)
             if len(raw)>max_bytes:raise ValueError('Public response exceeds bound')
+        remaining()
         return bytes(raw)
+    except Exception:
+        remaining()  # translate an interrupted protocol read into Stop or deadline, never a provider cooldown
+        raise
     finally:
         if response is not None:response.close()
         connection.close()

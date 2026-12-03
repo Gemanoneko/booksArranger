@@ -2453,6 +2453,7 @@ const rowActions={cleanup:{kind:'cleanup',label:'Retry cleanup',pending:'Checkin
   // Start over (follow-ups 2-4): in the Retry slot of a "review changed" row. The combined press and the release discard
   // a saved review, so they confirm first. Nothing else on the row moves.
   startover:{kind:'startover',label:'Start over',pending:'Starting over…',note:'Setting this job aside…',ready:"Set this failed job aside and send the book back to automatic processing. Starts automatic processing if it isn't running. Nothing is deleted.",endpoint:'/api/audiobook/startover',refused:'Start over was not accepted. Check the status above.'},
+  fresh_conversion:{kind:'fresh_conversion',label:'Start new conversion',pending:'Saving request…',note:'Saving the new conversion request…',ready:'Check the original files and start a new conversion. The previous attempt stays on record.',endpoint:'/api/audiobook/start-new-conversion',refused:'The new conversion request was not saved.'},
   combined:{kind:'combined',label:'Start over and let the app handle it',pending:'Starting over…',note:'Setting this job aside and discarding the saved review…',ready:"Set this failed job aside, discard this book's saved review (including any edits you made by hand), and let automatic processing take the book. Starts automatic processing if it isn't running. This can't be undone. The failed job and your audio files are kept.",endpoint:'/api/audiobook/startover',refused:'Start over was not accepted. Nothing was changed.',confirm:true},
   release:{kind:'release',label:'Let the app handle it',pending:'Discarding review…',note:'Discarding the saved review…',ready:"Discard this book's saved review, including any edits you made by hand, and let automatic processing take the book. Starts automatic processing if it isn't running. This can't be undone. Your audio files are not touched.",endpoint:'/api/audiobook/release',refused:"The review wasn't discarded. Select the row to read why.",confirm:true}};
 // Сказка (0.21.1 UX spec section 2): Convert… opens the confirmation; Confirm and convert saves it and queues the retry.
@@ -2546,6 +2547,8 @@ function rowAction(row){
   if(attentionOf(row)?.group==='reacquire')return null;
   const savedRequest=readmissionOf(row);
   if(savedRequest?.state==='queued')return {...rowActions.queued,label:queuedNextText(savedRequest),data:{allowed:false,reason:queuedNextText(savedRequest)}};
+  const fresh=attentionOf(row)?.retained_restart || attentionOf(row)?.fresh_review;
+  if(fresh)return fresh.allowed===true?{...rowActions.fresh_conversion,data:fresh}:null;
   const destination=attentionOf(row)?.destination_review;
   if(destination && readmissionOf(row)?.queued_next===true)return {...rowActions.queued,data:{allowed:false,reason:queuedNextText(readmissionOf(row))}};
   if(destination){
@@ -2618,8 +2621,13 @@ function pressedFor(row){
   if(Date.now()-memory.at>PRESS_MEMORY){pressed.delete(key);return null;}
   return memory;
 }
-function remember(key,state,kind,position){if(kind==='retry' || kind==='repair')pressed.set(key,{state,kind,at:Date.now(),position:Number.isInteger(position) && position>0?position:1});}
+function remember(key,state,kind,position){if(['retry','repair','fresh_conversion'].includes(kind))pressed.set(key,{state,kind,at:Date.now(),position:Number.isInteger(position) && position>0?position:1});}
 function queuedNextText(value){
+  if(value?.kind==='fresh_conversion' && value.state==='queued'){
+    if(state?.audiobook_jobs?.state!=='Running')return 'Queued — resume audiobook jobs';
+    const worker=state.audiobook_jobs.retry_checks?.worker;
+    return worker?.state==='checking' && worker.job_id===value.parent_job_id?'Checking originals':'Waiting to check originals';
+  }
   if(value?.state==='queued' || value?.child_job_id===null)return state?.audiobook_jobs?.retry_checks?.worker?.state==='checking' && state.audiobook_jobs.retry_checks.worker.job_id===value?.parent_job_id?'Checking retry':'Waiting for retry checks';
   const running=!!state?.audiobook_jobs?.current_job_id,position=Number.isInteger(value?.position) && value.position>0?value.position:1,ahead=(running?1:0)+position-1;
   return ahead===0?'Queued — runs next':ahead===1 && running?'Queued — runs after the current book':`Queued — runs after ${ahead.toLocaleString()} books`;
@@ -3556,6 +3564,14 @@ function attentionText(row){
   if(reacquire?.state==='required')return {status:'Need to reacquire',hint:(reacquire.certainty==='uncertain'?'The app cannot repair this damage without risking missing audio.':'The audio is damaged and cannot be repaired safely.')+' Delete the book, then get a new copy.',warn:true};
   const producer=producerRecoveryText(row);if(producer)return producer;
   const a=attentionOf(row);if(!a)return null;
+  if(a.retained_restart || a.fresh_review){
+    const saved=readmissionOf(row),fresh=a.retained_restart || a.fresh_review;
+    if(saved?.kind==='fresh_conversion' && saved.queued_next===true)
+      return {status:queuedNextText(saved),hint:'The current review, destination and original files are checked before a new conversion starts.'};
+    const status=a.retained_restart?'Earlier working files kept':'Earlier review used for this attempt';
+    const kept=a.retained_restart?'Earlier working files are kept. This attempt can’t be retried or cleared.':'';
+    return {status,hint:fresh.refusal || (fresh.allowed?rowActions.fresh_conversion.ready:[kept,fresh.reason].filter(Boolean).join(' ')),warn:true};
+  }
   if(a.retryable===true){const next=retryDate(a.retry_at);return {status:'Cleanup waiting',hint:(a.reason || 'Cleanup cannot continue yet.')+' The app will retry automatically.'+(next?' Next retry: '+next:''),warn:true};}
   const destination=a.destination_review;
   if(destination){
@@ -3718,7 +3734,8 @@ function relinkedDetail(row){
   if(!found || typeof found.was!=='string' || typeof found.now!=='string' || !found.now || Number.isNaN(at.getTime()))return '';
   const two=n=>String(n).padStart(2,'0'),name=path=>path.split(/[\\/]/).pop().normalize('NFC').toLowerCase();
   // A book renamed by hand (Senua M2) was matched by its file ID, size and hash, not by its name.
-  const matched=name(found.was)===name(found.now)?'name, file ID, size and hash':'file ID, size and hash';
+  const matched=Array.isArray(found.matched) && !found.matched.includes('file_id')?'name, size and SHA-256':
+    name(found.was)===name(found.now)?'name, file ID, size and hash':'file ID, size and hash';
   return `Technical detail: Found again after a move outside the app (${at.getDate()} ${MONTHS[at.getMonth()]}, ${two(at.getHours())}:${two(at.getMinutes())}). Was in ${found.was}. Now in ${found.now}. Matched by ${matched}.`;
 }
 function technicalText(row){
@@ -4784,13 +4801,14 @@ function membershipLine(row){
 }
 // ---- The destination block (sections 14-18): Goes to / Now in, the chosen folder, Choose folder…, a move's states.
 function destPlan(row){
-  const finished=rowFinished(row),move=moveOf(row),output=finished && typeof row.output?.path==='string' && row.output.path?row.output:null;
+  const recorded=row.kind==='candidate' && row.recorded_audiobook_location?.path?row.recorded_audiobook_location:null;
+  const finished=rowFinished(row) || !!recorded,move=moveOf(row),output=finished && typeof row.output?.path==='string' && row.output.path?row.output:null;
   if(finished){
     // Senua D1r3 (Judy): a renamed move waiting for a restart: its one file is already in the new place ('copy' keeps the old).
     if(move?.state==='unfinished' && move.cause==='renamed' && move.target)return {label:'Now in',path:sortedPath(move.target,row),absolute:move.target,finished:true};
-    if(!output)return null;
     if(move?.state==='queued' && move.target)return {label:'Moves to',path:sortedPath(move.target,null),absolute:move.target,finished:true};
     if(move?.state==='moving' && move.target)return {label:'Moving to',path:sortedPath(move.target,null),absolute:move.target,finished:true};
+    if(!output)return recorded?{label:'Recorded location',path:sortedPath(recorded.path,row),absolute:recorded.absolute,finished:true,recorded:true}:null;
     return {label:'Now in',path:sortedPath(output.path,row),absolute:output.absolute || (isAbsolutePath(output.path)?output.path:shownPath(output.path)),finished:true};
   }
   const ask=askOf(row),members=Array.isArray(row.members)?row.members:[];
@@ -4816,11 +4834,12 @@ function buildDestination(row,td,line=null){
   const entry={row,box:node('div','','goes-to-block'),line:line || node('p','','goes-to'),chosen:node('p','','field-help dest-chosen'),controls:node('div','','row-actions dest-controls'),
     confirm:node('div','','dest-confirm'),state:node('p','','field-help attention-hint dest-state')};
   destRows.set(row.id,entry);
-  const choose=node('button','Choose folder…','quiet row-retry'),reset=node('button','Use computed folder','quiet row-retry');choose.type='button';reset.type='button';
-  for(const [button,press] of [[choose,()=>chooseFolderPress(row.id)],[reset,()=>resetFolderPress(row.id)]]){
+  const choose=node('button','Choose folder…','quiet row-retry'),reset=node('button','Use computed folder','quiet row-retry'),edit=node('button','Correct audiobook details…','quiet row-retry');
+  choose.type='button';reset.type='button';edit.type='button';edit.title='Preview corrected title, series and number for this finished audiobook.';
+  for(const [button,press] of [[choose,()=>chooseFolderPress(row.id)],[reset,()=>resetFolderPress(row.id)],[edit,()=>openFinishedCorrection(row.id)]]){
     button.addEventListener('click',event=>{event?.stopPropagation?.();return press();});button.addEventListener('keydown',event=>event?.stopPropagation?.());
   }
-  entry.choose=choose;entry.reset=reset;entry.cancel=queueCancelButton(row,'move');entry.controls.append(choose,reset,entry.cancel);
+  entry.choose=choose;entry.reset=reset;entry.edit=edit;entry.cancel=queueCancelButton(row,'move');entry.controls.append(choose,edit,reset,entry.cancel);
   const ask=node('p','','field-help dest-confirm-text'),confirmButtons=node('div','','row-actions'),moveButton=node('button','Move book','quiet row-retry'),keep=node('button','Keep it here','quiet row-retry');
   moveButton.type='button';keep.type='button';moveButton.title=DEST_TIPS.move;keep.title=DEST_TIPS.keep;
   moveButton.addEventListener('click',event=>{event?.stopPropagation?.();return confirmMoveBack(row.id);});keep.addEventListener('click',event=>{event?.stopPropagation?.();keepHere(row.id);});
@@ -4837,8 +4856,8 @@ function chooseMode(row){
   const move=moveOf(row);
   if(destPending.has(row.id))return destPending.get(row.id).kind==='pick'?'picking':'saving';
   if(move?.state==='unfinished')return 'unfinished';  // ruling 73k: waits for a restart, ahead of moving
-  if(move?.state==='moving' || queueRunning(row,'move'))return 'moving';
-  if(move?.state==='queued' || queuedFor(row,'move'))return 'queued';
+  if(move?.state==='moving' || queueRunning(row,'move') || queueRunning(row,'destination'))return 'moving';
+  if(move?.state==='queued' || queuedFor(row,'move') || queuedFor(row,'destination'))return 'queued';
   if(pickerFlight)return 'pickingOther';
   return pickerBridge()?'ready':'nobridge';
 }
@@ -4852,6 +4871,10 @@ function destStateLine(row){
   const note=destNotes.get(row.id),move=moveOf(row),seen=moveSeen.get(row.id);
   if(destPending.get(row.id)?.kind==='pick')return {text:'Opening the folder picker…',warn:false,polite:true};
   if(destPending.get(row.id)?.kind==='send')return {text:'Saving the chosen folder…',warn:false,polite:true};
+  if(row.recorded_audiobook_location && (queuedFor(row,'destination') || queueRunning(row,'destination')))
+    return {text:'Checking the audiobook’s current location…',warn:false,polite:true};
+  if(row.finished_correction?.state==='held' && row.finished_correction.reason)
+    return {text:row.finished_correction.reason,warn:true,alert:true};
   if(chooseMode(row)==='pickingOther')return {text:DEST_TIPS.pickingOther,warn:false,polite:true};
   const fromMove=()=>{
     if(!move || !rowFinished(row))return null;
@@ -4877,10 +4900,14 @@ function updateDestination(entry){
   const mode=chooseMode(row),finished=plan.finished,confirming=finished && !!override && destConfirm.has(row.id),name=askName(row);
   if(!override || !finished)destConfirm.delete(row.id);
   entry.controls.hidden=confirming;entry.confirm.hidden=!confirming;
-  const face={picking:'Choosing…',saving:'Saving…',queued:'Queued',unfinished:'Needs restart',moving:'Moving…'}[mode] || 'Choose folder…';
-  const tip={picking:DEST_TIPS.picking,pickingOther:DEST_TIPS.pickingOther,saving:DEST_TIPS.saving,queued:appMove(row)?(moveInPlace(row)?DEST_OWN.rename:DEST_OWN.move):`${queueWord('move')} is queued for this book. Cancel it to use this.`,unfinished:DEST_TIPS.unfinished,moving:DEST_TIPS.moving,nobridge:DEST_TIPS.nobridge,offline:'Local server unavailable.'}[mode] || (finished?DEST_TIPS.chooseDone:DEST_TIPS.choose);
+  const checking=plan.recorded && (queuedFor(row,'destination') || queueRunning(row,'destination'));
+  const face=checking?'Checking…':({picking:'Choosing…',saving:'Saving…',queued:'Queued',unfinished:'Needs restart',moving:'Moving…'}[mode] || 'Choose folder…');
+  const tip=checking?'Checking the audiobook’s current location…':({picking:DEST_TIPS.picking,pickingOther:DEST_TIPS.pickingOther,saving:DEST_TIPS.saving,queued:appMove(row)?(moveInPlace(row)?DEST_OWN.rename:DEST_OWN.move):`${queueWord('move')} is queued for this book. Cancel it to use this.`,unfinished:DEST_TIPS.unfinished,moving:DEST_TIPS.moving,nobridge:DEST_TIPS.nobridge,offline:'Local server unavailable.'}[mode] || (plan.recorded?'Verify the audiobook’s location before moving it.':finished?DEST_TIPS.chooseDone:DEST_TIPS.choose));
   if(entry.choose.textContent!==face)entry.choose.textContent=face;if(entry.choose.title!==tip)entry.choose.title=tip;entry.choose.setAttribute('aria-label','Choose folder: '+name);
   if(mode==='ready')entry.choose.removeAttribute('aria-disabled');else entry.choose.setAttribute('aria-disabled','true');
+  entry.edit.hidden=!finished || !row.finished_correction;
+  entry.edit.disabled=!['ready','nobridge'].includes(mode) || !!row.finished_correction?.state;
+  entry.edit.setAttribute('aria-label','Correct audiobook details: '+name);
   entry.reset.hidden=!override;const resetTip=mode==='unfinished'?DEST_TIPS.unfinished:finished?DEST_TIPS.resetDone:DEST_TIPS.reset;if(entry.reset.title!==resetTip)entry.reset.title=resetTip;entry.reset.setAttribute('aria-label','Use computed folder: '+name);
   if(['ready','nobridge'].includes(mode))entry.reset.removeAttribute('aria-disabled');else entry.reset.setAttribute('aria-disabled','true');
   updateQueueCancel(entry.cancel,row,['move','destination']);
@@ -4891,9 +4918,103 @@ function updateDestination(entry){
 }
 function updateDestinations(){for(const entry of destRows.values())updateDestination(entry);}
 function destTitle(row){const ask=askOf(row);return askProposal(ask,'title') || row.review?.title || row.title_clue || 'this book';}
+
+const FINISHED_FIELDS=['title','series','number'];
+let finishedCorrection=null;
+function correctionInput(field){return $('finished-correction-'+field);}
+function correctionValues(){return Object.fromEntries(FINISHED_FIELDS.map(field=>[field,correctionInput(field).value.trim()]));}
+function correctionKey(values){return JSON.stringify(FINISHED_FIELDS.map(field=>values[field]));}
+function correctionMessage(text,error=false){
+  const status=$('finished-correction-message');status.textContent=text;status.setAttribute('role',error?'alert':'status');
+}
+function correctionControls(){
+  const session=finishedCorrection;if(!session)return;
+  const verifying=session.pending==='preview',applying=session.pending==='apply',key=correctionKey(correctionValues());
+  $('finished-correction-cancel').disabled=applying;
+  $('finished-correction-preview').disabled=!!session.pending;
+  $('finished-correction-apply').disabled=!!session.pending || session.plan?.key!==key;
+  $('finished-correction-preview').textContent=verifying?'Checking…':'Preview correction';
+  $('finished-correction-apply').textContent=applying?'Applying…':'Apply correction';
+  for(const field of FINISHED_FIELDS)correctionInput(field).disabled=applying;
+}
+function showCorrectionPlan(plan){
+  const section=$('finished-correction-plan'),values=$('finished-correction-values');
+  section.hidden=!plan;values.replaceChildren();if(!plan)return;
+  const tags=plan.tags || {},details=[['Title',plan.title],['Series',plan.series],['Number',plan.number],
+    ['Album',tags.album],['Grouping',tags.grouping],['Track',tags.track],['Sort title',tags.sort_name],['Sort album',tags.sort_album],
+    ['Current file',plan.from],['Destination',plan.to]];
+  for(const [label,value] of details){if(typeof value==='string' && value)values.append(node('dt',label),node('dd',value,label==='Current file' || label==='Destination'?'path':''));}
+}
+function openFinishedCorrection(id){
+  const entry=destRows.get(id),row=entry?.row,fields=row?.finished_correction;
+  if(finishedCorrection || !fields || entry.edit.disabled || entry.edit.hidden)return;
+  finishedCorrection={id,revision:row.revision,button:entry.edit,plan:null,pending:null,generation:0};
+  for(const field of FINISHED_FIELDS)correctionInput(field).value=fields[field] || '';
+  $('finished-correction-book').textContent=[fields.title || destTitle(row),fields.author].filter(Boolean).join(' — ');
+  showCorrectionPlan(null);correctionMessage('');correctionControls();
+  $('finished-correction-dialog').showModal?.();$('finished-correction-cancel').focus?.({preventScroll:true});
+}
+function closeFinishedCorrection(){
+  const session=finishedCorrection;if(!session || session.pending==='apply')return;
+  finishedCorrection=null;$('finished-correction-dialog').close?.();
+  const entry=destRows.get(session.id),button=entry?.edit || session.button;
+  (button.disabled || button.hidden?entry?.choose:button)?.focus?.({preventScroll:true});
+}
+function finishedCorrectionChanged(){
+  const session=finishedCorrection;if(!session || session.pending==='apply')return;
+  session.generation++;session.plan=null;session.pending=null;
+  showCorrectionPlan(null);correctionMessage('');correctionControls();
+}
+async function previewFinishedCorrection(){
+  const session=finishedCorrection;if(!session || session.pending)return;
+  const values=correctionValues(),key=correctionKey(values),generation=++session.generation;
+  session.plan=null;showCorrectionPlan(null);session.pending='preview';correctionMessage('Checking the proposed correction…');correctionControls();
+  try{
+    const answer=await request('/api/audiobook/finished-metadata/preview',{library:'Audiobooks',id:session.id,revision:session.revision,...values},PRESS_TIMEOUT);
+    if(finishedCorrection!==session || session.generation!==generation || correctionKey(correctionValues())!==key)return;
+    if(answer?.candidate_id!==session.id || answer.revision!==session.revision || correctionKey(answer)!==key ||
+      !/^[a-f0-9]{64}$/.test(answer.digest || '') || typeof answer.job_id!=='string' || !answer.from || !answer.to){
+      correctionMessage('The correction preview changed. Check the details and preview again.',true);return;
+    }
+    session.plan={key,answer};showCorrectionPlan(answer);correctionMessage('');
+  }catch(error){
+    if(finishedCorrection===session && session.generation===generation)correctionMessage(error.body?.error || 'The correction could not be previewed. Try again.',true);
+  }finally{
+    if(finishedCorrection===session && session.generation===generation){session.pending=null;correctionControls();}
+  }
+}
+async function applyFinishedCorrection(){
+  const session=finishedCorrection,values=correctionValues();
+  if(!session || session.pending || session.plan?.key!==correctionKey(values))return;
+  const row=destRows.get(session.id)?.row;
+  if(row?.revision!==session.revision){
+    session.plan=null;showCorrectionPlan(null);correctionMessage('This book changed. Close this dialog and open the current book.',true);correctionControls();return;
+  }
+  const {job_id,digest}=session.plan.answer;
+  session.pending='apply';correctionMessage('Sending the approved correction…');correctionControls();
+  try{
+    const answer=await request('/api/audiobook/finished-metadata/apply',{library:'Audiobooks',id:session.id,revision:session.revision,...values,job_id,digest},PRESS_TIMEOUT);
+    if(finishedCorrection!==session)return;
+    if(answer?.job_id!==job_id || !['pending','deferred','writing','written','renamed','cataloged','done'].includes(answer.state)){
+      correctionMessage(answer?.reason || 'The correction was not accepted. Check this book and preview again.',true);return;
+    }
+    destNotes.set(session.id,{text:answer.state==='done'?'Correction verified.':'Correction queued. The app verifies the audiobook before updating it.',warn:false,polite:true,at:Date.now()});
+    session.pending=null;closeFinishedCorrection();lastKey=null;updateDestinations();
+  }catch(error){
+    if(finishedCorrection===session)correctionMessage(error.body?.error || 'The app did not confirm this correction. Check the book before repeating it.',true);
+  }finally{
+    if(finishedCorrection===session){session.pending=null;correctionControls();}
+  }
+}
+for(const field of FINISHED_FIELDS)correctionInput(field)?.addEventListener('input',finishedCorrectionChanged);
+$('finished-correction-preview')?.addEventListener('click',previewFinishedCorrection);
+$('finished-correction-apply')?.addEventListener('click',applyFinishedCorrection);
+$('finished-correction-cancel')?.addEventListener('click',closeFinishedCorrection);
+$('finished-correction-dialog')?.addEventListener('cancel',event=>{event.preventDefault();closeFinishedCorrection();});
+
 function pickerStart(row){
   const override=overrideOf(row);if(override?.folder)return override.folder;if(lastChosenFolder)return lastChosenFolder;
-  const plan=destPlan(row),absolute=plan?.absolute;if(absolute && isAbsolutePath(absolute))return folderOf(absolute).replace(/[\\/]$/,'');
+  const plan=destPlan(row),absolute=plan?.absolute;if(absolute && !plan.recorded && isAbsolutePath(absolute))return folderOf(absolute).replace(/[\\/]$/,'');
   const root=state?.audiobook_output_root;return typeof root==='string'?root:'';
 }
 function hasApprove(row){const entry=askRows.get(row.id);return !!entry?.buttons?.some(item=>item.kind==='approve');}
@@ -4901,7 +5022,7 @@ async function chooseFolderPress(id){
   const entry=destRows.get(id),row=entry?.row,button=entry?.choose;
   if(!row || !button || pickerFlight || button.getAttribute('aria-disabled')==='true')return;
   const api=pickerBridge();if(!api)return;
-  const finished=rowFinished(row);
+  const finished=destPlan(row)?.finished===true;
   const flight={id};pickerFlight=flight;
   destPending.set(id,{kind:'pick',at:Date.now()});destNotes.delete(id);updateDestinations();
   let folder=null,failed=false;
@@ -4918,11 +5039,11 @@ async function chooseFolderPress(id){
 }
 async function sendDestination(id,folder){
   const entry=destRows.get(id),row=entry?.row;if(!row)return;
-  const finished=rowFinished(row),hadFocus=!!entry.box?.contains?.(document.activeElement);
+  const finished=destPlan(row)?.finished===true,hadFocus=!!entry.box?.contains?.(document.activeElement);
   destPending.set(id,{kind:'send',at:Date.now()});destNotes.delete(id);updateDestination(entry);
   try{
     const answer=await request('/api/candidate/destination',{library:'Audiobooks',id,revision:row.revision,folder},PRESS_TIMEOUT);
-    if(answer?.queued===true && typeof answer.id==='string')queueAccepted(row,'move',answer);
+    if(answer?.queued===true && typeof answer.id==='string')queueAccepted(row,'destination',answer);
     else applyDestination(row,answer,folder);
   }catch(error){
     const cause=error.body?.cause || error.body?.code,known=Object.hasOwn(MOVE_FAILURES,cause || '');
@@ -5975,7 +6096,7 @@ function updateQueueCancel(button,row,kinds){
   button.hidden=!shown && !request;
   if(request){
     // The queued press's own Cancel, worded the same (0.30.0): Cancel repair, "Take this repair out of the queue. Nothing was started."
-    const word=request.kind==='retry'?'retry':'repair',label='Cancel '+word;
+    const word=request.kind==='fresh_conversion'?'conversion request':request.kind==='retry'?'retry':'repair',label='Cancel '+word;
     if(button.textContent!==label)button.textContent=label;
     const tip=`Take this ${word} out of the queue. Nothing was started.`;if(button.title!==tip)button.title=tip;
     button.setAttribute('aria-label',`${label}: ${queueTitle(row)}`);
@@ -6477,8 +6598,12 @@ function joinOrderLine(dialog){
 function joinEffectLines(dialog){
   const effects=dialog.preview?.effects || {},lines=[],count=key=>Number(effects[key]) || 0;
   if(count('queued'))lines.push(count('queued')===1?'1 queued conversion is taken off the queue.':`${count('queued')} queued conversions are taken off the queue.`);
-  if(count('requests')){const kind=dialog.parts.find(part=>part.has_repair_request)?.request_kind==='retry'?'Retry':'Repair';
-    lines.push((count('requests')===1?`1 ${kind} request is cancelled.`:`${count('requests')} Retry or Repair requests are cancelled.`)+' The conversion repairs damaged parts itself.');}
+  if(count('requests')){
+    const fresh=dialog.parts.some(part=>part.request_kind==='fresh_conversion');
+    const kind=dialog.parts.find(part=>part.has_repair_request)?.request_kind==='retry'?'Retry':'Repair';
+    lines.push(fresh?`${plural(count('requests'),'queued conversion request','queued conversion requests')} cancelled.`:
+      (count('requests')===1?`1 ${kind} request is cancelled.`:`${count('requests')} Retry or Repair requests are cancelled.`)+' The conversion repairs damaged parts itself.');
+  }
   if(count('failed'))lines.push(count('failed')===1?'1 failed attempt is set aside. Its entry leaves Needs attention.':`${count('failed')} failed attempts are set aside. Their entries leave Needs attention.`);
   if(count('approvals'))lines.push('Approvals on these books are removed. Approve the joined book when it looks right.');
   const dropped=dialog.preview?.series?.dropped;
@@ -6580,7 +6705,8 @@ function setJoinStatus(text,warn,show){
 function joinDoneText(answer){
   const count=key=>Number(answer?.[key]) || 0,bits=[];
   if(count('queued'))bits.push(count('queued')===1?'1 queued conversion taken off the queue.':`${count('queued')} queued conversions taken off the queue.`);
-  if(count('requests'))bits.push(count('requests')===1?`1 ${answer.request_kind==='retry'?'Retry':'Repair'} request cancelled.`:`${count('requests')} Retry or Repair requests cancelled.`);
+  if(count('requests'))bits.push(answer.request_kind==='fresh_conversion'?`${plural(count('requests'),'conversion request','conversion requests')} cancelled.`:
+    count('requests')===1?`1 ${answer.request_kind==='retry'?'Retry':'Repair'} request cancelled.`:`${count('requests')} Retry or Repair requests cancelled.`);
   if(count('failed'))bits.push(count('failed')===1?'1 failed attempt set aside.':`${count('failed')} failed attempts set aside.`);
   return `Joined ${plural(count('parts'),'book','books')} into «${answer?.title || ''}».`+(bits.length?' '+bits.join(' '):' Approve it when it looks right.');
 }
@@ -6689,11 +6815,11 @@ function withdrawable(row){const value=readmissionOf(row);return value?.queued_n
 async function withdrawRequest(row){
   const value=withdrawable(row),key=retryKey(row);if(!value || withdrawing.has(row.id))return;
   if(selectedPath!==row.path)select(row,true);  // as a row's Retry press: its line lives with the selected book
-  const word=value.kind==='retry'?'retry':'repair',buttons=rowButtons(row.path),inRow=!!buttons?.contains?.(document.activeElement) || document.activeElement===$('retry-cancel');
+  const word=value.kind==='fresh_conversion'?'conversion request':value.kind==='retry'?'retry':'repair',buttons=rowButtons(row.path),inRow=!!buttons?.contains?.(document.activeElement) || document.activeElement===$('retry-cancel');
   withdrawing.add(row.id);controls();let answer=null,failure=null;
   try{answer=await request('/api/audiobook/retry-cancel',{library:'Audiobooks',id:row.id,revision:row.revision,job_id:row.creation.job.job_id},APPROVE_TIMEOUT);}catch(error){failure=error;}
   withdrawing.delete(row.id);
-  if(answer?.withdrawn===true){if(key)pressed.delete(key);queueAnnounce(`${queueWord(word)} cancelled: ${queueTitle(row)}.`);}
+  if(answer?.withdrawn===true){if(key)pressed.delete(key);queueAnnounce(`${value.kind==='fresh_conversion'?'Conversion request':queueWord(word)} cancelled: ${queueTitle(row)}.`);}
   else if(failure?.httpStatus===409 && failure.body?.code==='started')retryResult={key,text:`Too late to cancel: the ${word} has already started.`,warn:true};
   else if(failure)retryResult={key,text:failure.httpStatus?serverSentence(failure,'Cancel was not accepted. Nothing was changed.'):lostLine(),warn:true};
   controls();
