@@ -247,6 +247,24 @@
     <div class="toolbar"><button id="convert-cancel" class="quiet" type="button" title="Close without saving anything. Nothing starts." autofocus>Cancel</button><button id="convert-confirm" class="quiet" type="button" aria-disabled="true" title="Tick both statements first.">Confirm and convert</button></div>
     <p id="convert-dialog-status" role="status" aria-live="polite"></p>
   </dialog>
+  <dialog id="finished-correction-dialog" aria-labelledby="finished-correction-heading" aria-describedby="finished-correction-book">
+    <h2 id="finished-correction-heading">Correct audiobook details</h2>
+    <p id="finished-correction-book"></p>
+    <div class="review-grid correction-fields">
+      <label>Title<input id="finished-correction-title" type="text" maxlength="1000"></label>
+      <label>Series<input id="finished-correction-series" type="text" maxlength="1000"></label>
+      <label>Number<input id="finished-correction-number" type="text" inputmode="numeric" maxlength="5"></label>
+    </div>
+    <section id="finished-correction-plan" aria-label="Verified correction preview" hidden>
+      <dl id="finished-correction-values"></dl>
+    </section>
+    <p id="finished-correction-message" role="status" aria-live="polite"></p>
+    <div class="toolbar">
+      <button id="finished-correction-cancel" class="quiet" type="button" title="Close this correction without applying it." autofocus>Cancel</button>
+      <button id="finished-correction-preview" class="quiet" type="button" title="Check the title, series, number and exact audiobook location.">Preview correction</button>
+      <button id="finished-correction-apply" type="button" title="Approve the exact tags and location shown in this preview." disabled>Apply correction</button>
+    </div>
+  </dialog>
   <dialog id="discard-dialog" aria-labelledby="discard-dialog-title" aria-describedby="discard-dialog-body">
     <h2 id="discard-dialog-title">Discard this book's saved review?</h2>
     <p id="discard-dialog-book"></p>

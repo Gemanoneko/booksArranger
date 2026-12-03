@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import sys
 import json
+import os
 import queue
 from pathlib import Path
 import tempfile
@@ -19,7 +20,7 @@ from scanner import Inventory, connect
 from scan_wait import close_scan, finish_scan
 from web_server import BrowserServer, Handler
 
-SCRATCH = Path(__file__).resolve().parents[1] / 'scratch' / 'web-2026-10-09' / 'tests'
+SCRATCH = Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT', Path(__file__).resolve().parents[1] / 'scratch')) / 'web-2026-10-09' / 'tests'
 SCRATCH.mkdir(parents=True,exist_ok=True)
 
 class ResponseWriteTests(unittest.TestCase):
@@ -531,7 +532,18 @@ class BrowserTests(unittest.TestCase):
         with patch.object(self.server.merge, 'destination_choose', return_value={'outcome': 'saved', 'destination_override': None, 'preview': None, 'move': None}) as choose:
             code, body = self.json_call('/api/candidate/destination', {'library': 'Audiobooks', 'id': identity, 'revision': 1, 'folder': None, 'queue': True, 'title': 'Book'})
         self.assertEqual((code, body['outcome']), (200, 'saved'), body)
-        choose.assert_called_once_with(identity, 1, None)
+        choose.assert_called_once_with(identity, 1, None, relink=False)
+
+    def test_destination_route_queues_stale_publication_verification(self):
+        from destination_overrides import Refused
+        identity='00000000-0000-4000-8000-000000000001'
+        request={'library':'Audiobooks','id':identity,'revision':1,'folder':str(self.base),'title':'Fixture book'}
+        with patch.object(self.server.merge,'destination_choose',side_effect=Refused('relink_required','Check location.')) as choose, \
+             patch.object(self.server.actions,'enqueue',return_value={'queued':True,'id':'fixture-queue-id'}) as enqueue:
+            code,body=self.json_call('/api/candidate/destination',request)
+        self.assertEqual((code,body['id']),(202,'fixture-queue-id'))
+        choose.assert_called_once_with(identity,1,str(self.base),relink=False)
+        enqueue.assert_called_once_with('destination',identity,'Fixture book',{'revision':1,'folder':str(self.base)},always=True)
 
 
 class StartupWorkerClosureTests(unittest.TestCase):

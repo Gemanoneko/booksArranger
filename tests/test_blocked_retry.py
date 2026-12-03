@@ -166,6 +166,15 @@ class EligibilityTests(Base):
 
 
 class PressTimeTests(Base):
+    def test_stale_frozen_revision_is_not_advertised_as_retryable(self):
+        job_id,_,_=self.q.blocked(leftover=False)
+        manifest=json.loads(self.q.row(job_id)['manifest'])
+        self.assertTrue(self.q.statuses()[job_id]['allowed'])
+        with connect(self.q.db) as db:
+            db.execute('UPDATE book_groups SET revision=2 WHERE id=?',(manifest['candidate_id'],))
+        self.assert_refused(job_id,RETRY_BOOK_CHANGED,lambda:self.q.retry(job_id,revision=2))
+        self.assertNotIn(job_id,self.q.statuses())
+
     def test_stale_screen_guard_drain_and_close_refuse_with_the_row_unchanged(self):
         closing,_,_=self.q.blocked(leftover=False)
         job_id,_,_=self.q.blocked(leftover=False);manifest=json.loads(self.q.row(job_id)['manifest'])

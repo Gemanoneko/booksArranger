@@ -413,10 +413,13 @@ def found(db, *, job_id, kind, candidate_id, start, final, proof):
     move_id = str(uuid.uuid4())
     now = stamp()
     target = final['final_path']
+    found_proof=proof.get('found') or {}
+    detail={'matched':found_proof['matched']} if found_proof.get('explicit_move') else None
     db.execute('INSERT INTO book_moves(move_id,job_id,kind,candidate_id,generation,state,strategy,target_folder,target_root,target_path,from_json,final_json,temp_path,cause,detail,progress,override_id,created_utc,updated_utc,origin)'
-               ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,?,?,?)',
+               ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,NULL,NULL,?,?,?)',
                (move_id, job_id, kind, candidate_id, generation, 'complete', 'found', ntpath.dirname(target), str(final['root']), target,
-                json.dumps(start, ensure_ascii=False, sort_keys=True), json.dumps(final, ensure_ascii=False, sort_keys=True), now, now, 'found'))
+                json.dumps(start, ensure_ascii=False, sort_keys=True), json.dumps(final, ensure_ascii=False, sort_keys=True),
+                json.dumps(detail) if detail else None, now, now, 'found'))
     _event(db, move_id, None, 'queued', {'start': start, 'target': target, 'origin': 'found'})
     _event(db, move_id, 'queued', 'complete', proof)
     return load(db, move_id)
@@ -433,7 +436,8 @@ def relinks(db, candidate_ids):
                              tuple(candidate_ids)):
         move = _row(record)
         found[move['candidate_id']] = {'at': move['created_utc'], 'was': (move.get('from') or {}).get('final_path') or '',
-                                       'now': (move.get('final') or {}).get('final_path') or move['target_path']}
+                                       'now': (move.get('final') or {}).get('final_path') or move['target_path'],
+                                       'matched': (move['detail'] or {}).get('matched')}
     return found
 
 

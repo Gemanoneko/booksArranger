@@ -3,6 +3,8 @@ import copy,hashlib,json,os
 from manifest_compatibility import same_value  # 0.30.0 sort-1: a frozen data-folder location meets its place after the moves
 from organization import frozen_plan,POLICY
 
+FRESH_CONVERSION_SCHEMA='books-fresh-conversion-v1'
+
 def packed(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
 def digest(value):return hashlib.sha256(packed(value).encode()).hexdigest()
 def reviewed(value):
@@ -28,9 +30,34 @@ def bind(parent,fresh,output_root,*,retention=None,dispose=False):
     target['retry_intent']=binding
     return target
 
+def _originals_match(prior,fresh):
+    def sources(manifest):
+        return sorted((os.path.normcase(os.path.abspath(item['path'])),item['sha256']) for item in manifest['sources'])
+    return prior['root']==fresh['root'] and sources(prior)==sources(fresh)
+
+def bind_fresh_conversion(parent,fresh):
+    """A newly approved conversion of every original, with its predecessor kept in history."""
+    prior=json.loads(parent['manifest'])
+    if any(key in prior or key in fresh for key in ('replacement_id','replacement_parent_job_id','manual_conversion','task_kind')):
+        raise ValueError('New conversion cannot replace a protected publication lineage')
+    if (fresh['job_id']==parent['job_id'] or fresh['candidate_id']!=prior['candidate_id']
+            or parent['state']!='needs attention' or parent['output']
+            or 'publication_intent' in json.loads(parent['journal']) or digest(prior)!=parent['manifest_hash']):
+        raise ValueError('Retained attempt changed')
+    if not _originals_match(prior,fresh):
+        raise ValueError('The current review does not match every original file from the retained attempt')
+    approved=reviewed(fresh)
+    binding={'schema':FRESH_CONVERSION_SCHEMA,'parent_job_id':parent['job_id'],'parent_manifest_hash':parent['manifest_hash'],
+             'parent_journal_sha256':hashlib.sha256(parent['journal'].encode()).hexdigest(),
+             'approved_manifest':approved,'approved_manifest_sha256':digest(approved),'target_root':approved['output_root']}
+    return dict(fresh,retry_intent=binding)
+
 def validate(manifest,current,output_root):
     try:
         binding=manifest['retry_intent'];approved=binding['approved_manifest']
+        if binding['schema']==FRESH_CONVERSION_SCHEMA:
+            return (binding['approved_manifest_sha256']==digest(approved) and same_value(approved,reviewed(current))
+                    and binding['target_root']==str(output_root) and reviewed(manifest)==approved)
         if binding['schema']!='books-explicit-retry-intent-v1' or binding['approved_manifest_sha256']!=digest(approved) or not same_value(approved,reviewed(current)):return False
         if binding['routing_policy_version']!=POLICY or binding['target_root']!=str(output_root):return False
         routing=dict(approved['metadata'],organization_policy=POLICY)
@@ -46,6 +73,8 @@ def guard(db,manifest,current,output_root):
     if not parent or parent['manifest_hash']!=binding['parent_manifest_hash'] or hashlib.sha256(parent['journal'].encode()).hexdigest()!=binding['parent_journal_sha256'] or parent['output'] or parent['state']!='needs attention':return False
     relation=db.execute('SELECT binding FROM audio_retry_intents WHERE parent_job_id=? AND child_job_id=?',(parent['job_id'],manifest['job_id'])).fetchone()
     if not relation or json.loads(relation[0])!=binding:return False
+    if binding['schema']==FRESH_CONVERSION_SCHEMA:
+        return _originals_match(json.loads(parent['manifest']),manifest)
     if binding.get('retained_checkpoint_id'):
         from producer_recovery import verify_retained
         attempt=verify_retained(db,parent['job_id'],parent['attempt_id'],('isolated_retained','disposing','disposed') if binding.get('retained_disposal') is True else ('isolated_retained',))

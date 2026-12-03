@@ -899,6 +899,20 @@ class SeriesBackfill:
         self._set(job_id, 'pending', '', record)
         self.wake.set()
 
+    @staticmethod
+    def operator_fields(manifest):
+        """The editable fields of an original publication eligible for an explicit correction."""
+        metadata = manifest.get('metadata')
+        if not isinstance(metadata,dict):return None
+        facts = manifest.get('metadata_facts')
+        if not isinstance(facts,dict):facts={}
+        source = facts.get('series_source')
+        if not isinstance(source,dict):source={}
+        if facts.get('destination_override') or (metadata.get('series') and source.get('provider') != 'entered'):
+            return None
+        return {key: str(metadata.get(key) or '') for key in ('title', 'series', 'number')} | {
+            'author': str(metadata.get('canonical_author') or metadata.get('author') or '')}
+
     def operator_preview(self, candidate_id, revision, title, series, number):
         """Plan an explicit title and series correction to one verified audiobook."""
         import book_move
@@ -933,13 +947,14 @@ class SeriesBackfill:
             raise ValueError('The audiobook has no complete verified output receipt.')
         old = ordinary(output['final_path'])
         merge._require_sorted(old)
-        facts = manifest.get('metadata_facts') or {}
         with connect(self.database) as db:
             moved = book_move.have(db) and db.execute("SELECT 1 FROM book_moves WHERE job_id=? AND state NOT IN ('failed','cancelled')", (job_id,)).fetchone()
-        if moved or facts.get('destination_override') or manifest['metadata'].get('series'):
-            raise ValueError('This audiobook already has a series or a chosen folder.')
-        if title == manifest['metadata'].get('title'):
-            raise ValueError('Enter a title different from the published audiobook title.')
+        live_override = getattr(merge, '_live_override', None)
+        fields = self.operator_fields(manifest)
+        if moved or fields is None or callable(live_override) and live_override(row, job_id=job_id):
+            raise ValueError('This audiobook has a verified series or a chosen folder.')
+        if (title, series, number) == tuple(fields[key] for key in ('title', 'series', 'number')):
+            raise ValueError('Change the title, series or number before previewing a correction.')
         root = published_root(manifest, output)
         configured = getattr(merge.inventory, 'output_root', None)
         if not configured or root != ordinary(configured) or not old.is_relative_to(root):
@@ -948,8 +963,12 @@ class SeriesBackfill:
         target = self._operator_target(manifest, output, review)
         if target == str(old) or not self._absent({'root': str(root)}, target, report_error=True):
             raise ValueError('The planned audiobook name already exists.')
+        import name_write
+        tags = {'album': album(review), 'grouping': series, 'track': number, 'sort_album': album(review)}
+        tags.update(name_write.wanted(manifest['metadata'], review))
         plan = {'job_id': job_id, 'candidate_id': candidate_id, 'revision': row['revision'], 'fingerprint': row['fingerprint'],
                 'from': str(old), 'to': target, 'title': title, 'series': series, 'number': number,
+                'previous_title': fields['title'], 'author': fields['author'], 'tags': tags,
                 'manifest': encoded(manifest)[1], 'output': encoded(output)[1]}
         return dict(plan, digest=encoded(plan)[1])
 
@@ -985,11 +1004,11 @@ class SeriesBackfill:
         if (plan['job_id'], plan['digest']) != (job_id, digest):
             raise ValueError('The audiobook or its planned place changed since the preview.')
         found = {'name': plan['series'], 'number': plan['number'], 'provider': 'user', 'source_url': ''}
-        names = {'title': plan['title']}
+        names = {'title': plan['title']} if plan['title'] != plan['previous_title'] else {}
         self._set(job_id, 'pending', '', dict(operator_plan=plan, move_approved=True, approved_found=found,
                                              approved_target=plan['to'], approved_binding=plan['manifest'],
                                              approved_utc=_stamp(), approved_by='user', approved_names=names,
-                                             approved_name_reasons=[{'kind': 'title', 'provider': 'user', 'approval_digest': plan['digest']}]))
+                                             approved_name_reasons=[{'kind': 'title', 'provider': 'user', 'approval_digest': plan['digest']}] if names else []))
         self.wake.set()
         return {'job_id': job_id, 'state': 'pending'}
 
@@ -1085,7 +1104,8 @@ class SeriesBackfill:
             if entry and (final or entry['state'] in ACTIVE or record.get('next_attempt', 0) > self.clock()) \
                     or newest.get(manifest.get('candidate_id')) != row['job_id']:
                 continue
-            if review.get('series') or not review.get('title') or not review.get('canonical_author'):
+            explicit = record.get('move_approved') and record.get('operator_plan')
+            if (review.get('series') and not explicit) or not review.get('title') or not review.get('canonical_author'):
                 continue
             if entry and entry['state'] in WAITING_ON and self._cleanup(row['job_id']) == 'held':
                 continue  # step 4a: still blocked by a cleanup on hold; a cheap catalog read, never a try

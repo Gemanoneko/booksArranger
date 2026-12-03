@@ -24,6 +24,7 @@ import book_restart
 import groups
 import m4b_readmission
 import retry_refusal
+import retry_intent
 from audio_jobs import AudioJobs, RetryRefused, RETRY_BOOK_CHANGED
 from automatic_processing import AutomaticProcessing
 from merge_service import MergeService
@@ -31,7 +32,7 @@ from review_backend import member_key
 from scanner import connect
 from web_server import BrowserServer, Handler
 
-AREA = Path(__file__).resolve().parents[1] / 'scratch' / 'start-over-tests'
+AREA = Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT', Path(__file__).resolve().parents[1] / 'scratch')) / 'start-over-tests'
 REFUSED = 'M4B preservation requires review: Unsupported structural box'
 
 
@@ -156,7 +157,7 @@ class Base(unittest.TestCase):
         s.working = SimpleNamespace(admission_clear=lambda row: None)
         s.stage_root = self.c.base / 'staging'
         s.stage_root.mkdir()
-        s.cleanup = SimpleNamespace(status=lambda job_id=None: None)
+        s.cleanup = SimpleNamespace(status=lambda job_id=None: None,pause=Mock())
         self.jobs_state = {'state': 'Idle', 'queued': 0, 'failed': 0}
         s.state = lambda: dict(self.jobs_state)
         s.status_snapshot = lambda: dict(self.jobs_state)  # the real one keeps a monitor connection open
@@ -225,6 +226,22 @@ class SourceChangedTests(Base):
     def salem(self):
         identity, paths = self.c.book('salem', files=('Салимов удел 1.m4b', 'Салимов удел 2.m4b'), approved_by_app=True)
         return identity, paths, self.stopped(identity, paths)
+
+    def test_admitted_parent_refuses_start_over_before_opening_unchanged_original(self):
+        identity, paths = self.c.book('already admitted')
+        job_id = self.stopped(identity, paths)
+        with connect(self.c.db) as db:
+            m4b_readmission.ensure(db)
+            db.execute('INSERT INTO m4b_readmissions VALUES(?,?,?,?,?,?,?,?)',
+                       (job_id, 'retry', 1, 'admitted', str(uuid.uuid4()), '', 'a', 'b'))
+        before = self.c.job_row(job_id)
+        with patch('scanner.fresh_stat', side_effect=AssertionError('Start over tried to open an unchanged original')):
+            with self.assertRaises(RetryRefused) as result:
+                self.press(identity, job_id)
+        self.assertEqual(result.exception.cause, 'changed')
+        self.assertEqual(self.c.job_row(job_id), before)
+        self.assertEqual(self.c.set_aside(), [])
+        self.assertTrue(Path(paths[0]).is_file())
 
     def test_salem_part_one_smaller_than_frozen_offers_start_over_and_the_press_sets_the_job_aside(self):
         identity, paths, job_id = self.salem()
@@ -307,6 +324,31 @@ class SourceChangedTests(Base):
 
 
 class StartOverTests(Base):
+    def test_busy_grouping_refuses_without_waiting_for_its_lock(self):
+        identity, paths = self.c.book('group lock')
+        job_id = self.c.stuck(identity, paths)
+        before = self.c.job_row(job_id)
+        lock = Mock()
+        lock.acquire.return_value = False
+        self.s.inventory.group_lock = lock
+        with self.assertRaises(RetryRefused) as result:
+            self.press(identity, job_id)
+        self.assertEqual(result.exception.cause, 'busy')
+        lock.acquire.assert_called_once_with(blocking=False)
+        self.assertEqual(self.c.job_row(job_id), before)
+        self.assertEqual(self.c.set_aside(), [])
+
+    def test_retained_working_history_offers_only_current_approved_fresh_conversion(self):
+        identity, paths = self.c.book('retained', files=('01.mp3', '02.mp3'), context={
+            'metadata_approved': True, 'source_coverage_confirmed': True, 'order_confirmed': True})
+        job_id = self.c.stuck(identity, paths)
+        with patch('storage_relocation_native.retained_job_ids', return_value={job_id}):
+            result = self.summary(job_id)
+        self.assertIs(result['retained_restart']['allowed'], True)
+        self.assertNotIn('startover', result)
+        self.assertNotIn('retry', result)
+        self.assertNotIn('working', result)
+
     def test_the_job_is_set_aside_kept_and_the_book_goes_back_to_automatic_processing(self):
         identity, paths = self.c.book('auto', approved_by_app=True)
         job_id = self.c.stuck(identity, paths)
@@ -488,6 +530,132 @@ class StartOverTests(Base):
         self.assertEqual((str(caught.exception), caught.exception.cause), (MergeService.EDITING, 'editing'))
         self.assertEqual(self.c.set_aside(), [])
         self.assertTrue(self.c.group(multi)['review'] and self.c.group(leased)['review'])
+
+
+class FreshConversionTests(Base):
+    def reviewed(self):
+        identity, paths = self.c.book('retained originals', files=('01.mp3','02.mp3','03.mp3'))
+        job_id = self.c.stuck(identity, paths)
+        parent = self.c.job_row(job_id)
+        fresh = json.loads(parent['manifest'])
+        sources = []
+        for original in fresh['sources']:
+            path=Path(original['path'])
+            stat=path.stat()
+            sources.append(dict(original,size=stat.st_size,modified=str(stat.st_mtime_ns),
+                                fingerprint={'size':stat.st_size,'modified':str(stat.st_mtime_ns)}))
+        hashes={member_key(source['path']):source for source in sources}
+        keys=list(hashes)
+        reviewed={'title':'Newly approved English title'}
+        context={'metadata_approved':True,'source_coverage_confirmed':True,'order_confirmed':True,
+                 'track_order':keys,'included':keys,'cover_id':'approved-cover','source_hashes':hashes}
+        with connect(self.c.db) as db:
+            db.execute('UPDATE book_groups SET review=? WHERE id=?',(json.dumps(reviewed),identity))
+            db.execute('INSERT INTO candidate_context VALUES(?,?,?)',(identity,2,json.dumps(context)))
+        fresh.update(job_id=str(uuid.uuid4()),candidate_revision=2,metadata=reviewed,sources=sources,
+                     output_root=self.s.inventory.output_root,destination=str(Path(self.s.inventory.output_root)/'Series'/'New title.m4b'),
+                     cover={'id':'approved-cover'},chapters=[],cleanup_policy={'enabled':True,'empty_source_folders':False})
+        def verify(*args,**kwargs):
+            self.assertEqual(args,('Audiobooks',identity,2))
+            self.assertTrue(kwargs['allow_existing_job'])
+            for source in sources:
+                if hashlib.sha256(Path(source['path']).read_bytes()).hexdigest()!=source['sha256']:
+                    raise ValueError('Source changed — review required')
+            return fresh
+        self.s.reviews.build_manifest=Mock(side_effect=verify)
+        return identity,paths,parent,fresh
+
+    def test_fresh_conversion_waits_while_paused_and_keeps_retained_rows_and_bytes(self):
+        identity,paths,parent,fresh=self.reviewed()
+        job_id=parent['job_id']
+        from working_lifecycle import WorkingLifecycle
+        self.s.working=WorkingLifecycle(self.c.db,self.s.stage_root)
+        attempt=str(uuid.uuid4())
+        self.c.jobs._update(job_id,state='running',attempt_id=attempt)
+        self.s.working.begin(dict(json.loads(parent['manifest']),attempt_id=attempt))
+        stage=self.s.stage_root/job_id/attempt
+        stage.mkdir(parents=True)
+        kept=stage/'source00000.mp3'
+        self.s.working.planned(stage,kept)
+        kept.write_bytes(b'retained working source')
+        self.c.jobs._update(job_id,state='needs attention')
+        parent=self.c.job_row(job_id)
+        def receipts():
+            with connect(self.c.db) as db:
+                return [tuple(row) for table in ('working_attempts','working_files')
+                        for row in db.execute('SELECT * FROM '+table+' WHERE job_id=?',(job_id,))]
+        before=receipts()
+        originals=[Path(path).read_bytes() for path in paths]
+        with patch('storage_relocation_native.retained_job',return_value=True),patch('working_lifecycle.retained_job',return_value=True):
+            request=self.s.start_new_conversion('Audiobooks',identity,2,job_id)
+            self.assertEqual((request['state'],request['kind']),('queued',m4b_readmission.FRESH_CONVERSION))
+            self.s.reviews.build_manifest.assert_not_called()
+            self.assertIsNone(self.c.jobs._thread,'the press must leave the paused queue alone')
+            self.assertEqual(self.worker_runs,[],'the automatic pass must stay paused')
+            with self.assertRaisesRegex(RetryRefused,'can’t be retried or cleared'):
+                self.s.clear_working_files('Audiobooks',identity,2,job_id)
+            child=self.s._next_m4b_readmission()  # same admission hook as a resumed audiobook queue
+        self.assertEqual(child,fresh['job_id'])
+        self.assertNotEqual(child,job_id)
+        child_row=self.c.job_row(child)
+        manifest=json.loads(child_row['manifest'])
+        self.assertIsNone(child_row['attempt_id'])
+        self.assertEqual((manifest['candidate_revision'],manifest['destination'],manifest['cleanup_policy']),
+                         (2,fresh['destination'],fresh['cleanup_policy']))
+        self.assertNotEqual(manifest['destination'],json.loads(parent['manifest'])['destination'])
+        self.assertNotEqual(manifest['cleanup_policy'],json.loads(parent['manifest'])['cleanup_policy'])
+        with connect(self.c.db) as db:
+            self.assertTrue(retry_intent.guard(db,manifest,fresh,fresh['output_root']))
+            self.assertEqual(m4b_readmission.describe(db,job_id)['child_job_id'],child)
+        self.assertEqual(self.c.job_row(job_id),parent)
+        self.assertEqual(receipts(),before)
+        self.assertEqual(kept.read_bytes(),b'retained working source')
+        self.assertEqual([Path(path).read_bytes() for path in paths],originals)
+        self.assertEqual(self.c.set_aside(),[])
+
+    def test_fresh_conversion_keeps_originals_and_retires_no_history_on_source_proof_refusal(self):
+        identity,paths,parent,_=self.reviewed()
+        job_id=parent['job_id']
+        with patch('storage_relocation_native.retained_job',return_value=True):
+            self.s.start_new_conversion('Audiobooks',identity,2,job_id)
+            Path(paths[-1]).write_bytes(b'changed fixture original')
+            self.assertIsNone(self.s._next_m4b_readmission())
+        with connect(self.c.db) as db:
+            result=m4b_readmission.describe(db,job_id)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM audio_jobs').fetchone()[0],1)
+        self.assertEqual((result['state'],result['reason']),('refused','Source changed — review required'))
+        self.assertEqual(Path(paths[-1]).read_bytes(),b'changed fixture original')
+        self.assertEqual(self.c.job_row(job_id),parent)
+
+
+    def test_older_retry_requires_review_then_uses_the_new_approved_revision_and_policy(self):
+        identity,paths,original_parent,fresh=self.reviewed()
+        job_id=original_parent['job_id']
+        self.c.jobs._update(job_id,journal='{}',reason='Work refused before its attempt')
+        parent=self.c.job_row(job_id)
+        revision,approved=self.c.context(identity)
+        with connect(self.c.db) as db:
+            db.execute('DELETE FROM m4b_readmissions WHERE parent_job_id=?',(job_id,))
+            db.execute('UPDATE candidate_context SET data=? WHERE id=?',(json.dumps(dict(approved,metadata_approved=False)),identity))
+        current=self.summary(job_id)
+        self.assertNotIn('retry',current)
+        self.assertFalse(current['fresh_review']['allowed'])
+        self.assertIn('Manual review',current['fresh_review']['reason'])
+        with self.assertRaisesRegex(RetryRefused,'earlier review'):
+            self.s.retry_blocked_job('Audiobooks',identity,revision,job_id)
+        with self.assertRaisesRegex(RetryRefused,'Manual review'):
+            self.s.start_new_conversion('Audiobooks',identity,revision,job_id)
+        self.s.reviews.build_manifest.assert_not_called()
+        with connect(self.c.db) as db:
+            db.execute('UPDATE candidate_context SET data=? WHERE id=?',(json.dumps(approved),identity))
+        self.assertTrue(self.summary(job_id)['fresh_review']['allowed'])
+        self.assertEqual(self.s.start_new_conversion('Audiobooks',identity,revision,job_id)['state'],'queued')
+        child=self.s._next_m4b_readmission()
+        self.assertEqual(child,fresh['job_id'])
+        detail=json.loads(self.c.job_row(child)['manifest'])
+        self.assertEqual((detail['destination'],detail['cleanup_policy']),(fresh['destination'],fresh['cleanup_policy']))
+        self.assertEqual(self.c.job_row(job_id),parent)
+        self.assertTrue(all(Path(path).is_file() for path in paths))
 
 
 class ReleaseTests(Base):
@@ -907,6 +1075,19 @@ class RouteTests(unittest.TestCase):
 
     def identity(self):
         return {'library': 'Audiobooks', 'id': self.route_id, 'revision': 1}
+
+    def test_fast_startover_refusal_and_queued_fresh_route_need_no_status_refresh(self):
+        from merge_service import StartOverRefused
+        job=str(uuid.uuid4())
+        self.merge.start_over=Mock(side_effect=StartOverRefused(RETRY_BOOK_CHANGED,'changed'))
+        self.merge.start_new_conversion=Mock(return_value={'state':'queued','kind':'fresh_conversion'})
+        self.merge.restart_row=Mock(side_effect=AssertionError('unexpected row refresh'))
+        self.merge.automatic=SimpleNamespace(status=Mock(side_effect=AssertionError('unexpected status refresh')))
+        body=self.identity()|{'job_id':job}
+        self.assertEqual(self.call('/api/audiobook/startover',body)[:2],
+                         (409,{'error':RETRY_BOOK_CHANGED,'cause':'changed'}))
+        self.assertEqual(self.call('/api/audiobook/start-new-conversion',body)[:2],
+                         (202,{'state':'queued','kind':'fresh_conversion'}))
 
     def call(self, path, data=None):
         handler = Handler.__new__(Handler)

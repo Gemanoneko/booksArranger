@@ -1226,7 +1226,8 @@ class Handler(BaseHTTPRequestHandler):
         cause (the page picks its words from it) and the book's refreshed row."""
         body={'error':str(error)}
         if getattr(error,'cause',None):body['cause']=error.cause
-        if identity:
+        from merge_service import StartOverRefused
+        if identity and not isinstance(error,StartOverRefused):
             row=self.server.merge.restart_row(identity) if hasattr(self.server.merge,'restart_row') else None
             if row is not None:body['row']=row
         self.response(409,body)
@@ -1286,6 +1287,15 @@ class Handler(BaseHTTPRequestHandler):
             except RetryRefused as error:
                 self.refused(error,id);return
             self.response(202,result|{'automatic_processing':self.automatic_status()});return
+        if path=='/api/audiobook/start-new-conversion':
+            self.shape(data,{'library','id','revision','job_id'})
+            library,id,revision=self.candidate_identity({key:data[key] for key in ('library','id','revision')})
+            from audio_jobs import RetryRefused
+            try:
+                result=self.server.merge.start_new_conversion(library,id,revision,self.uuid_value(data['job_id']),server_closing=self.server.closing)
+            except RetryRefused as error:
+                self.refused(error);return
+            self.response(202,result);return
         if path=='/api/audiobook/prepare-recovery':
             self.shape(data,{'job_id'})
             job_id=self.uuid_value(data['job_id'])
@@ -1323,7 +1333,7 @@ class Handler(BaseHTTPRequestHandler):
             if len({identity for identity,_ in checked})!=len(checked):raise ValueError('Each book may be selected once')
             result=self.server.merge.release_selected('Audiobooks',checked,server_closing=self.server.closing)
             self.response(202,result|{'automatic_processing':self.automatic_status()});return
-        if path in {'/api/automatic/start','/api/automatic/stop','/api/automatic/draft'}:
+        if path in {'/api/automatic/start','/api/automatic/draft'}:
             automatic=self.server.merge.automatic
             if path.endswith('/draft'):
                 self.shape(data,{'id','revision','active'})
@@ -1340,7 +1350,6 @@ class Handler(BaseHTTPRequestHandler):
                 # 0.31.1 (Futaba's QA, Major 2): a Start checks every finished book again, in the background.
                 recheck=getattr(self.server.merge,'recheck_finished_books',None)
                 if callable(recheck):recheck()
-            else:value=automatic.stop()
             self.response(202,{'automatic_processing':value});return
         if path=='/api/queue/cancel':
             # Cancel a queued action (Judy 1.7): out of the queue, nothing started; 409 'started' when it is too late.
@@ -1562,8 +1571,12 @@ class Handler(BaseHTTPRequestHandler):
             import destination_overrides,book_move
             self.shape(data,{'library','id','revision','folder'},{'title'})
             library,id,revision=self.candidate_identity({key:data[key] for key in ('library','id','revision')})
-            try:result=self.server.merge.destination_choose(id,revision,self.folder_value(data['folder']))
+            folder=self.folder_value(data['folder'])
+            try:result=self.server.merge.destination_choose(id,revision,folder,relink=False)
             except (destination_overrides.Refused,book_move.Refused) as refusal:
+                if refusal.cause=='relink_required':
+                    answer=self.server.actions.enqueue('destination',id,self.queue_title(data),{'revision':revision,'folder':folder},always=True)
+                    self.response(202,answer);return
                 self.response(409,{'error':str(refusal),'cause':refusal.cause,'code':refusal.cause});return
             self.response(200,result);return
         if path=='/api/candidate/join-preview':
@@ -1817,6 +1830,18 @@ class Handler(BaseHTTPRequestHandler):
                 # Admission does not read the catalog or invalidate its snapshots.
                 self.status_control=False
                 self.response(202,self.queue_press(path,data,always=True));return
+            if path=='/api/automatic/stop':
+                # Stop accepts without the control/status locks. Its owned dispatch invalidates status afterward.
+                self.status_control=False
+                if data:raise ValueError('Automatic controls require an empty object; scope is Audiobooks')
+                if self.server.closing:
+                    self.response(409,{'error':'The local server is stopping or stopped.','code':'closing'});return
+                if still_loading(self.server):
+                    self.response(409,{'error':NOT_YET,'code':'loading'});return
+                try:value=self.server.merge.automatic.request_stop()
+                except ValueError as error:
+                    self.response(409,{'error':str(error),'code':'closing'});return
+                self.response(202,{'automatic_processing':value});return
             if path in READ_ONLY_POSTS and isinstance(data,dict) and data.get('queue') is not True:self.status_control=False  # ruling 75a: a read keeps it
             if path=='/api/sources/check':
                 # Senua S-m3 (0.29.0): probed without a merge admission (sources_check).
@@ -1824,8 +1849,8 @@ class Handler(BaseHTTPRequestHandler):
                     if self.server.closing:self.fail(409,'Server is shutting down');return
                     if still_loading(self.server):self.response(409,{'error':NOT_YET,'code':'loading'});return
                 self.sources_check(data);return
-            merge_routes={'/api/sources/rows','/api/sources/dismiss','/api/automatic/start','/api/automatic/stop','/api/automatic/draft','/api/inspect','/api/open-folder','/api/candidate/review','/api/candidate/routing-preview','/api/candidate/match','/api/candidate/covers','/api/candidate/tracks','/api/audiobook/create','/api/audiobook/replace','/api/audiobook/queue','/api/audiobook/pause','/api/audiobook/resume','/api/audiobook/cleanup/retry','/api/audiobook/cleanup','/api/audiobook/restore','/api/audiobook/recovery/delete','/api/audiobook/retry','/api/audiobook/repair','/api/audiobook/retry-all','/api/audiobook/keep',
-                         '/api/audiobook/startover','/api/audiobook/release','/api/audiobook/release-selected','/api/automatic/cancel-start',
+            merge_routes={'/api/sources/rows','/api/sources/dismiss','/api/automatic/start','/api/automatic/draft','/api/inspect','/api/open-folder','/api/candidate/review','/api/candidate/routing-preview','/api/candidate/match','/api/candidate/covers','/api/candidate/tracks','/api/audiobook/create','/api/audiobook/replace','/api/audiobook/queue','/api/audiobook/pause','/api/audiobook/resume','/api/audiobook/cleanup/retry','/api/audiobook/cleanup','/api/audiobook/restore','/api/audiobook/recovery/delete','/api/audiobook/retry','/api/audiobook/repair','/api/audiobook/retry-all','/api/audiobook/keep',
+                         '/api/audiobook/startover','/api/audiobook/start-new-conversion','/api/audiobook/release','/api/audiobook/release-selected','/api/automatic/cancel-start',
                          '/api/audiobook/clear-working','/api/audiobook/prepare-recovery','/api/audiobook/confirm-convert','/api/candidate/metadata-choice',
                          '/api/candidate/approve','/api/candidate/approve-preview','/api/candidate/scan-again','/api/candidate/dismiss','/api/candidate/keep-separate',
                          '/api/candidate/destination','/api/candidate/join-preview','/api/candidate/join','/api/audiobook/retry-cancel',

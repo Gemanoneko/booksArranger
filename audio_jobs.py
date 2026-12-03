@@ -324,6 +324,7 @@ RETRY_GATE_REFUSED = "Retry was not accepted: the app's check says this M4B can'
 RETRY_CHECKING = 'The app is checking this M4B before offering Retry. The row updates itself.'
 # Retry pressed on an outdated view (for example, the job was already queued); the panel updates itself.
 RETRY_BOOK_CHANGED = "This book's status changed. Check the updated status above."
+RETRY_NEW_REVIEW = 'This attempt used an earlier review. Review the current book to start a new conversion.'
 RETRY_JOB_CHANGED = RETRY_BOOK_CHANGED
 RETRY_REVIEW_CHANGED = "The book's review or source files changed. Review the book again."
 RETRY_CLOSING = 'Books Arranger is closing. Retry after it restarts.'
@@ -895,6 +896,7 @@ class AudioJobs:
                 if retry_context is not None:
                     parent,group,context=retry_context[:3]
                     expected_destination=retry_context[3] if len(retry_context)>3 else None
+                    fresh_request=retry_context[4] if len(retry_context)>4 else None
                     if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
                     if expected_destination and (not self.destination_policy or destination_admission.current(db,parent,self.destination_policy())!=expected_destination):raise ValueError(destination_admission.STALE)
                     actual=db.execute('SELECT * FROM audio_jobs WHERE job_id=?',(parent['job_id'],)).fetchone()
@@ -906,6 +908,12 @@ class AudioJobs:
                     if not current_group or tuple(current_group)!=group or not current_context or tuple(current_context)!=context:raise ValueError('Approved retry evidence changed')
                     binding=frozen.get('retry_intent')
                     if not isinstance(binding,dict) or binding.get('parent_job_id')!=parent['job_id'] or binding.get('parent_manifest_hash')!=parent['manifest_hash']:raise ValueError('Explicit retry parent binding missing')
+                    from retry_intent import FRESH_CONVERSION_SCHEMA
+                    if binding.get('schema')==FRESH_CONVERSION_SCHEMA:
+                        import m4b_readmission
+                        if not fresh_request or fresh_request[1]!=frozen['candidate_revision']:
+                            raise ValueError('New conversion request is unavailable')
+                        m4b_readmission.commit_fresh_request(db,parent['job_id'],frozen['job_id'],fresh_request,timestamp)
                     db.execute('INSERT INTO audio_retry_intents VALUES(?,?,?,?)',(parent['job_id'],frozen['job_id'],json.dumps(binding,sort_keys=True),timestamp))
                 if repair_context is not None:
                     parent,group,context=repair_context
@@ -1122,6 +1130,8 @@ class AudioJobs:
             latest = self._newest_jobs(db, wanted) if rows else {}
             cleaned = {r[0] for r in db.execute("SELECT job_id FROM source_cleanup")} if rows and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_cleanup'").fetchone() else set()
             shapes = {row['job_id']: self._retry_shape(db, row, latest) for row in rows}
+            revisions = dict(db.execute('SELECT id,revision FROM book_groups WHERE id IN (SELECT value FROM json_each(?))',
+                                        (json.dumps(list(wanted)),))) if any(shapes.values()) and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_groups'").fetchone() else {}
             import m4b_readmission
             readmission = m4b_readmission.status(db, [row['job_id'] for row in rows]) if rows else {}
             import reacquire_sources
@@ -1248,9 +1258,16 @@ class AudioJobs:
                     value['source_changed'] = changed
                     value.pop('retry', None)
                     value.pop('repair', None)
+            shape=shapes[row['job_id']]
+            if shape is not None and revisions.get(shape.get('candidate_id'))!=shape.get('candidate_revision'):
+                value['group']='other'
+                value.pop('retry',None)
+                if isinstance(revisions.get(shape.get('candidate_id')),int):
+                    value['retry_review_changed']=True
             if row['job_id'] in readmission:value['readmission'] = readmission[row['job_id']]  # queued_next + position, or a refusal reason
             if readmission.get(row['job_id'],{}).get('state')=='queued':
-                value={'group':'checking','cause':None,'originals_untouched':value.get('originals_untouched',False),'readmission':readmission[row['job_id']],'retry_wait':True}
+                value={'group':'checking','cause':None,'originals_untouched':value.get('originals_untouched',False),'readmission':readmission[row['job_id']],'retry_wait':True,
+                       **({'retry_review_changed':True} if value.get('retry_review_changed') else {})}
 
             if reacquire.get(row['job_id']):
                 value={'group':'reacquire','cause':None,'originals_untouched':True,'reacquire':reacquire[row['job_id']]}

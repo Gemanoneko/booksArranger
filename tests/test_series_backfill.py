@@ -16,7 +16,7 @@ from merge_service import MergeService,file_identity
 from metadata import propose
 from scanner import connect
 
-AREA=ROOT/'scratch'/'series-backfill-tests';AREA.mkdir(parents=True,exist_ok=True)
+AREA=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',ROOT/'scratch'))/'series-backfill-tests';AREA.mkdir(parents=True,exist_ok=True)
 TITLE,AUTHOR='Призраки белых ночей','Обухова Лена'
 
 # 0.31.0: these cases are about the write itself (the retag, its proofs, the rename, every restart point), on a book whose
@@ -28,14 +28,16 @@ def setUpModule():
 def tearDownModule():
     series_backfill.WRITE_WITHOUT_APPROVAL=_GUARD
 
-def make_book(path,faststart=False):
+def make_book(path,faststart=False,review=None):
     """A small published-style audiobook: AAC audio, one attached cover, two chapters, title/artist tags."""
     folder=path.parent;cover=folder/'cover.png';chapters=folder/'chapters.txt'
     subprocess.run([shutil.which('ffmpeg'),'-v','error','-nostdin','-y','-f','lavfi','-i','color=c=red:s=32x32:d=1','-frames:v','1',str(cover)],check=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     chapters.write_text(';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n',encoding='utf-8')
+    tags={'album':series_backfill.album(review),'grouping':review['series'],'track':review['number']} if review is not None else {'album':TITLE}
     subprocess.run([shutil.which('ffmpeg'),'-v','error','-nostdin','-y','-f','lavfi','-i','sine=frequency=440:duration=2','-i',str(cover),'-f','ffmetadata','-i',str(chapters),
         '-map','0:a','-map','1:v','-map_chapters','2','-c:a','aac','-b:a','64k','-c:v','copy','-disposition:v:0','attached_pic',
-        '-metadata','title='+TITLE,'-metadata','artist='+AUTHOR,'-metadata','album='+TITLE,'-metadata','album_artist='+AUTHOR,'-metadata','media_type=2',
+        '-metadata','title='+TITLE,'-metadata','artist='+AUTHOR,'-metadata','album_artist='+AUTHOR,'-metadata','media_type=2',
+        *[part for key,value in tags.items() for part in ('-metadata',f'{key}={value}')],
         *(['-movflags','+faststart'] if faststart else []),'-f','mp4',str(path)],check=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     cover.unlink();chapters.unlink()
 
@@ -49,15 +51,19 @@ def create_temp(path, data):
 
 class Library:
     """One published book in a private library and the catalog rows that describe it."""
-    def __init__(self,base,faststart=False,separate_sorted=False,hierarchy=False):
+    def __init__(self,base,faststart=False,separate_sorted=False,hierarchy=False,entered_series=False):
         """separate_sorted: as installed, the source library and the Sorted output folder are different folders."""
         self.base=base;self.root=base/'library';self.db=base/'catalog.sqlite3';self.stage_root=base/'merge-cache'/'audio-staging';self.stage_root.mkdir(parents=True)
         self.source_root=self.root
         if separate_sorted:self.root=base/'Audiobooks Sorted';self.source_root.mkdir(parents=True)
         self.review={'title':TITLE,'canonical_author':AUTHOR,'author':AUTHOR,'original_language':'Russian','series':'','number':'','genre':'','topic':'','narrator':'','multi_author':False,'anthology':False}
         if hierarchy:self.review['organization_policy']='books-hierarchy-v2'
-        self.path=Path(propose('',str(self.root),'audiobook',{},self.review)['path']);self.path.parent.mkdir(parents=True)
-        make_book(self.path,faststart)
+        facts=None
+        if entered_series:
+            self.review.update(original_language='Unknown',series='Старая серия',number='2')
+            facts={'policy_version':'standing-17-v1','series_state':'verified','series_source':{'provider':'entered'},'entered_names':{'fields':['series','number']}}
+        self.path=Path(propose('',str(self.root),'audiobook',{},self.review,automatic_facts=facts)['path']);self.path.parent.mkdir(parents=True)
+        make_book(self.path,faststart,self.review if entered_series else None)
         self.job_id=str(uuid.uuid4());self.candidate=str(uuid.uuid4())
         with connect(self.db) as db:
             db.executescript('''CREATE TABLE audio_jobs (job_id TEXT PRIMARY KEY, manifest TEXT NOT NULL, manifest_hash TEXT NOT NULL, state TEXT NOT NULL, stage TEXT NOT NULL, attempt_id TEXT, journal TEXT NOT NULL, output TEXT, reason TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL);
@@ -71,6 +77,7 @@ class Library:
             size=self.path.stat().st_size;digest=sha(self.path)
             manifest={'job_id':self.job_id,'candidate_id':self.candidate,'candidate_revision':2,'root':str(self.source_root),'destination':str(self.path),'metadata':dict(self.review),'sources':[],'cover':{}}
             if separate_sorted:manifest['output_root']=str(self.root)
+            if facts is not None:manifest['metadata_facts']=facts
             self.output={'job_id':self.job_id,'root':str(self.root),'final_path':str(self.path),'size':size,'sha256':digest,'parent_identity':ancestry,
                          'validation':{'profile':AUTOMATIC_PROFILE,'duration':2.0,'sha256':digest,'size':size,'tags':{'title':TITLE,'artist':AUTHOR}}}
             text,manifest_hash=encoded(manifest)
@@ -188,8 +195,8 @@ class BackfillTests(unittest.TestCase):
         with patch.object(SeriesBackfill,'catalog',catalog):backfill.run_pass()
         self.assertEqual(lib.state(backfill),('done',''));self.assertEqual(seen,[['a file rename']]);self.assertEqual(critical_sections.open_sections(),[])
 
-    def operator_fixture(self):
-        lib=Library(self.lib.base/'operator',separate_sorted=True,hierarchy=True)
+    def operator_fixture(self,entered_series=False):
+        lib=Library(self.lib.base/'operator',separate_sorted=True,hierarchy=True,entered_series=entered_series)
         merge=lib.merge()
         merge.inventory.output_root=str(lib.root)
         merge.reviews=SimpleNamespace(_row=Mock(return_value={'id':lib.candidate,'revision':2,'fingerprint':'b'*64}))
@@ -275,6 +282,48 @@ class BackfillTests(unittest.TestCase):
         self.assertIn('destination already exists',result['reason'])
         self.assertEqual(sha(lib.path),lib.original)
         self.assertEqual(Path(plan['to']).read_bytes(),b'other book')
+
+    def test_operator_replaces_entered_series_in_finished_audiobook(self):
+        lib,merge,backfill,args=self.operator_fixture(entered_series=True)
+        from publication_binding import PublicationBindings
+        merge.inventory.roots={'Audiobooks':str(lib.source_root)}
+        merge.reviews._row.return_value.update(members=[],metadata={})
+        merge.series_backfill=backfill;merge.publication_bindings=PublicationBindings(lib.db)
+        merge.operation_lock=threading.RLock();merge.draining=False
+        merge.move_same_volume=None;merge.move_fault=None;merge.move_requester=None
+        merge._publication_verified=lambda _record:None
+        merge._sorting_move=Mock(wraps=MergeService._sorting_move.__get__(merge))
+        self.assertEqual(backfill.candidates(),[],'automatic lookup leaves an entered series alone')
+        plan=backfill.operator_preview(*args)
+        target=Path(plan['to'])
+        self.assertEqual(target.parent,lib.root/AUTHOR/'Chronicles')
+        self.assertFalse(target.parent.exists())
+        proof=lib.base/'original-media.m4b';shutil.copyfile(lib.path,proof)
+        self.assertEqual(backfill.approve_operator(*args,lib.job_id,plan['digest'])['state'],'pending')
+        # The queued explicit correction must be picked up even though this book already has a series.
+        with patch('series_backfill.WRITE_WITHOUT_APPROVAL','hold'):
+            backfill.run_pass()
+        self.assertEqual(lib.state(backfill),('done',''))
+        self.assertFalse(lib.path.exists())
+        merge._sorting_move.assert_called_once_with(lib.job_id,plan['to'],origin='user')
+        self.assertTrue(target.is_file(),'the normal verified move created the canonical series folder')
+        media_unchanged(proof,target,threading.Event())
+        row=lib.row();metadata=json.loads(row['manifest'])['metadata'];output=json.loads(row['output'])
+        self.assertEqual([metadata[field] for field in ('title','series','number')],list(args[2:]))
+        self.assertEqual(metadata['canonical_author'],AUTHOR)
+        self.assertEqual(output['validation']['tags']['grouping'],'Chronicles')
+        effective,_=merge.publication_bindings.current(output)
+        self.assertEqual((effective['final_path'],effective['sha256']),(str(target),sha(target)))
+
+    def test_operator_does_not_replace_a_series_from_research(self):
+        lib,_merge,backfill,args=self.operator_fixture(entered_series=True)
+        manifest=json.loads(lib.row()['manifest']);manifest['metadata_facts']['series_source']['provider']='fantlab'
+        with connect(lib.db) as db:
+            db.execute('UPDATE audio_jobs SET manifest=? WHERE job_id=?',(json.dumps(manifest),lib.job_id))
+        with self.assertRaisesRegex(ValueError,'verified series'):
+            backfill.operator_preview(*args)
+        self.assertIsNone(backfill.entry(lib.job_id))
+        self.assertEqual(sha(lib.path),lib.original)
 
     def test_a_book_outside_the_sorted_folder_is_left_as_it_is(self):
         # Audit m4: no temp file, rename or delete inside a source folder: the output folder unset, the book's folder

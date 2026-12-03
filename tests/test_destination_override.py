@@ -23,6 +23,7 @@ import entered_names
 import organization
 import source_config
 from merge_service import MergeService
+from native_io import DirectoryBoundary
 from scanner import connect
 import test_book_move as fixture
 
@@ -274,7 +275,9 @@ def merge_double(fix, finished=True, computed=None):
              '_after_move', 'cancel_move', '_publication_location', '_all_source_roots', '_destination_changed', '_start_move_recovery',
              '_move_to_chosen', '_approval_destination', '_move_running', '_unfinished_move', '_renamed_waiting', 'open_folder', 'OVERRIDE_REPLANNED', 'OVERRIDE_UNAVAILABLE',
              '_source_directories', 'FOLDER_UNAVAILABLE', 'rewriting',  # rewriting: run_move asks it (0.31.0 R33)
-             '_follow_up_now', '_writes_of', 'WRITE_LEDGERS')  # R35: run_move records an ended write's follow-up first
+             '_follow_up_now', '_writes_of', 'WRITE_LEDGERS', '_move_start', '_relink_move_source', '_relink_path_claimed',
+             '_removal_hold', '_retained_cleanup_job', '_known_identity', '_remember_identity', '_identity_key',
+             '_absence_proof', '_output_files', '_namesakes', '_name_key', '_relink_matches', '_with_recorded_id', '_require_sorted', 'output_policy')
     Double = type('Double', (), {name: MergeService.__dict__[name] for name in names})
     double = Double()
     row = {'id': fix.candidate, 'revision': 1, 'title_clue': 'Book', 'members': [{'path': str(fix.library / 'a.mp3')}], 'metadata': {}}
@@ -291,6 +294,7 @@ def merge_double(fix, finished=True, computed=None):
     double._validated_outputs = {}
     with connect(fix.db) as db:
         db.execute('CREATE TABLE IF NOT EXISTS owned_artifacts(path TEXT PRIMARY KEY, job_id TEXT, kind TEXT, sha256 TEXT, size INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS verified_outputs(path TEXT, sha256 TEXT, job_id TEXT, identity TEXT, verified TEXT, PRIMARY KEY(path,sha256))')
         import groups
         groups.setup(db)
         db.execute('INSERT INTO book_groups(id,root,scope,revision,fingerprint,evidence) VALUES(?,?,?,?,?,?)',
@@ -307,6 +311,85 @@ def merge_double(fix, finished=True, computed=None):
 
 
 class ChooseTests(fixture.MoveFixture):
+    def historical_publication(self):
+        historical=self.library/'Former Author'/self.old.name
+        historical.parent.mkdir()
+        with DirectoryBoundary(self.library,historical.parent) as boundary:
+            original=dict(self.output,root=str(self.library),final_path=str(historical),
+                          parent_identity=[list(item) for item in boundary.identities])
+        self.manifest['metadata']={'author':'Author A and Author B','canonical_author':'Author A and Author B','title':'Book'}
+        with connect(self.db) as db:
+            db.execute('UPDATE audio_jobs SET manifest=?,output=?,journal=? WHERE job_id=?',
+                       (json.dumps(self.manifest),json.dumps(original),json.dumps({'publication_intent':original}),self.job_id))
+        return historical
+
+    def test_explicit_finished_move_relinks_verified_stale_publication(self):
+        merge=merge_double(self)
+        historical=self.historical_publication()
+        frozen=self.jobs()
+        answer=merge.destination_choose(self.candidate,1,str(self.other))
+        self.assertEqual(answer['move']['state'],'moved')
+        self.assertEqual(self.effective()['final_path'],str(self.other/self.old.name))
+        self.assertEqual((self.other/self.old.name).read_bytes(),self.payload)
+        self.assertFalse(historical.exists());self.assertFalse(self.old.exists())
+        self.assertEqual(self.jobs(),frozen,'both original author credits and the historical receipt remain frozen')
+        with connect(self.db) as db:
+            found=book_move.relinks(db,[self.candidate])[self.candidate]
+        self.assertEqual((found['was'],found['now']),(str(historical),str(self.old)))
+        self.assertEqual(found['matched'],['name','size','sha256'])
+
+    def test_queued_stale_folder_choice_runs_one_verified_move(self):
+        from test_ruling35 import Server,until
+        server=Server();merge=merge_double(self);server.merge=merge
+        self.addCleanup(server.actions.close)
+        self.historical_publication()
+        merge.move_requester=lambda move,title:server.actions.enqueue(
+            'move',move['candidate_id'],title,{'move_id':move['move_id'],'origin':move['origin']},always=True)
+        server.actions.enqueue('destination',self.candidate,'Fixture',{'revision':1,'folder':str(self.other)},always=True)
+        self.assertTrue(until(lambda:len(server.actions.view()['queue_outcomes'])==2),server.actions.view())
+        outcomes=server.actions.view()['queue_outcomes']
+        self.assertEqual([(item['action'],item['result']) for item in outcomes],[('destination','done'),('move','done')])
+        self.assertEqual((self.other/self.old.name).read_bytes(),self.payload)
+        with connect(self.db) as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT state,origin FROM book_moves ORDER BY generation')],
+                             [('complete','found'),('complete','user')])
+
+    def test_explicit_relink_refuses_duplicate_bytes_wrong_digest_and_other_owners(self):
+        merge=merge_double(self)
+        self.historical_publication()
+        duplicate=self.old.with_name('Different Name.m4b')
+        duplicate.write_bytes(self.payload)
+        for case,reason in [('duplicate','uniquely verified'),('digest','uniquely verified'),('owner','belongs to another')]:
+            with self.subTest(case=case):
+                if case=='digest':
+                    duplicate.unlink();self.old.write_bytes(b'0'*len(self.payload))
+                if case=='owner':
+                    self.old.write_bytes(self.payload)
+                    with connect(self.db) as db:
+                        db.execute('INSERT INTO owned_artifacts VALUES(?,?,?,?,?)',(str(self.old),str(uuid.uuid4()),'output',self.output['sha256'],len(self.payload)))
+                before=self.jobs()
+                with self.assertRaisesRegex(overrides.Refused,reason) as error:
+                    merge.destination_choose(self.candidate,1,str(self.other))
+                self.assertEqual(error.exception.cause,'relink_unverified')
+                self.assertEqual(self.jobs(),before)
+                self.assertFalse(list(self.other.iterdir()))
+                self.assertTrue(self.old.is_file())
+                with connect(self.db) as db:
+                    self.assertEqual(book_move.relinks(db,[self.candidate]),{})
+
+    def test_relink_requires_complete_sorted_listing_and_a_reachable_recorded_ancestor(self):
+        merge=merge_double(self)
+        historical=self.historical_publication()
+        real=os.scandir
+        for folder,reason in ((self.old.parent,'sorted library could not be checked completely'),(historical.parent,'checked for absence')):
+            def scan(path):
+                if Path(path)==folder:raise PermissionError('synthetic unreadable directory')
+                return real(path)
+            with self.subTest(folder=folder),patch('os.scandir',side_effect=scan),self.assertRaisesRegex(overrides.Refused,reason):
+                merge.destination_choose(self.candidate,1,str(self.other))
+        self.assertEqual(self.old.read_bytes(),self.payload)
+        self.assertFalse(list(self.other.iterdir()))
+
     def test_finished_book_choice_queues_a_move_never_a_conversion(self):
         merge = merge_double(self)
         jobs = self.jobs()
@@ -633,6 +716,21 @@ class QueueTests(unittest.TestCase):
         queue.items.append({'id': 'x', 'action': 'move', 'book_id': identity, 'title': '', 'args': {'move_id': 'm2'}, 'queued_at': 0, 'blocker': 'operation'})
         self.assertEqual(queue.cancel('x'), {'cancelled': True})
         self.assertEqual(self.server.merge.cancelled, ['m2'])
+
+    def test_running_destination_worker_can_enqueue_one_move_for_its_book(self):
+        from action_queue import ActionQueue
+        queue=ActionQueue(self.server,poll=.01)
+        queue._start=lambda:None
+        queue.blocker=lambda *_args,**_kwargs:None
+        queue.running={'id':'d','action':'destination','book_id':'book','title':'Book','args':{},'queued_at':0}
+        with self.assertRaisesRegex(ValueError,'already has a queued action'):
+            queue.enqueue('move','book','Book',{'move_id':'m'},always=True)
+        queue.thread=threading.current_thread()
+        first=queue.enqueue('move','book','Book',{'move_id':'m'},always=True)
+        self.assertEqual(queue.enqueue('move','book','Book',{'move_id':'m'},always=True)['id'],first['id'])
+        with self.assertRaisesRegex(ValueError,'already has a verified move'):
+            queue.enqueue('move','book','Book',{'move_id':'replacement-move'},always=True)
+        self.assertEqual([(item['action'],item['args']) for item in queue.items],[('move',{'move_id':'m'})])
 
     def test_a_move_whose_retries_ran_out_is_an_unfinished_outcome_73k(self):
         """Ruling 73k: the queue outcome says 'unfinished' with the folder and the engine's move line (title is the queue's

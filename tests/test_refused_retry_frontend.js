@@ -52,6 +52,25 @@ function techOf(tr){const title=tr.children[4].title || '';assert.ok(!/Technical
   paint([m4bRow('p')]);tr=rowOf('p');
   assert.equal(statusCell(tr).textContent,'Stopped — ready to retry');assert.equal(actionButtons(tr)[0].textContent,'Retry');assert.equal(actionButtons(tr)[0].disabled,false);
 
+  const keptRow=m4bRow('kept',{retry:undefined,attention:{group:'other',retained_restart:{allowed:true}}});
+  paint([keptRow]);tr=rowOf('kept');
+  assert.equal(actionButtons(tr)[0].textContent,'Start new conversion');
+  assert.equal(actionButtons(tr)[0].title,'Check the original files and start a new conversion. The previous attempt stays on record.');
+  assert.ok(!actionButtons(tr).some(button=>/Retry|Clear working/.test(button.textContent) && !button.hidden));
+  const hold=m4bRow('fresh-review',{retry:undefined,attention:{group:'other',fresh_review:{allowed:false,reason:'Use Manual review.'}}});
+  paint([hold]);tr=rowOf('fresh-review');
+  assert.match(statusCell(tr).textContent,/Earlier review used for this attempt/);
+  assert.equal(actionButtons(tr).some(button=>/Retry|Start new conversion/.test(button.textContent)),false);
+  const pausedFresh=m4bRow('kept',{retry:undefined,attention:{group:'other',retained_restart:{allowed:false}},
+    readmission:{queued_next:true,state:'queued',kind:'fresh_conversion',parent_job_id:'job-kept',child_job_id:null}});
+  run("state.audiobook_jobs={state:'Paused',retry_checks:{waiting:1}}");
+  paint([pausedFresh]);tr=rowOf('kept');
+  assert.match(statusCell(tr).textContent,/Queued — resume audiobook jobs/);
+  context.fixture=pausedFresh;run('select(fixture,true);controls()');
+  assert.equal(get('retry-cancel').textContent,'Cancel conversion request');
+  run('state='+JSON.stringify(backend));
+  assert.equal(get('resume-jobs').disabled,false);
+
   // Every cause: status and hint from the copy map; behaviour from the fix; none of the internal words.
   // working_files: superseded by follow-up 2, section 2.2 (the live state of the files decides, see test_working_frontend.js);
   // source_changed: the hint names Start over (follow-up 2, section 1.2).
