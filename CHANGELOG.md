@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.31.6] - 2026-12-03
+
+### Fixed
+
+- Clear stale temporary-cleanup holds when the published audiobook and removal receipts verify that no tracked files remain.
+- Reconcile legacy source-folder holds after verifying the relocated audiobook and confirming the historical source folders are already absent.
+- Repair a zero chapter-image sample count when the image boundaries can be proved. Preserve the AAC bytes, timing, chapters and images.
+
 ## [v0.31.5] - 2026-11-28
 
 ### Fixed

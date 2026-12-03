@@ -155,6 +155,88 @@ class TemporaryCleanupTests(unittest.TestCase):
         s.working=SimpleNamespace(schedule_published=lambda job_id:None,discharge_published=lambda *a,**k:None)
         return s
     def temporary(self):status=self.source.status(self.job_id);return status['temporary_cleanup'],status['reason']
+    interrupted_reason='Temporary cleanup interrupted; remaining copies retained'
+    def interrupt_temporary_cleanup(self, *, after_removal=True):
+        self.retire()
+        recovery=RecoveryRetention(self.storage).purge(self.job_id)
+        self.assertEqual(recovery['state'],'deleted')
+        write=self.storage._set
+        def stop_before_completion(job_id,output_hash,state,reason=''):
+            if state=='completed':raise InterruptedError(self.interrupted_reason)
+            return write(job_id,output_hash,state,reason)
+        hook=(patch.object(self.storage,'_set',side_effect=stop_before_completion) if after_removal else
+              patch.object(self.storage,'_dispose',side_effect=InterruptedError(self.interrupted_reason)))
+        with hook,self.assertRaisesRegex(InterruptedError,self.interrupted_reason):
+            self.storage.run(self.job_id)
+        self.assertEqual(self.temporary(),('needs_attention',self.interrupted_reason))
+        self.assertEqual(self.storage.status()[0]['output_hash'],self.output['sha256'])
+
+    def test_interruption_after_last_removal_is_reconciled_by_next_sweep(self):
+        self.interrupt_temporary_cleanup()
+        with connect(self.db) as db:
+            receipts=db.execute("SELECT path,state FROM storage_cleanup_files WHERE job_id=? AND kind='staging'",(self.job_id,)).fetchall()
+        self.assertEqual(len(receipts),len(self.output['validation']['staging_artifacts']['files']))
+        self.assertTrue(all(row['state']=='removed' and not Path(row['path']).exists() for row in receipts))
+        with self.assertRaisesRegex(BoundaryError,'temporary-copy cleanup must complete'):
+            self.storage.run_folders(self.job_id)
+        self.merge()._finish_temporary_cleanups()
+        self.assertEqual(self.temporary(),('completed',''))
+        self.assertEqual(self.storage.folder_status(self.job_id)['state'],'completed')
+
+    def test_unverifiable_remaining_file_is_preserved_with_specific_reason(self):
+        self.interrupt_temporary_cleanup()
+        path=self.stage/'checked.m4b'
+        path.write_bytes(b'unverifiable replacement')
+        service=self.merge()
+        service._finish_temporary_cleanups()
+        service._finish_temporary_cleanups()
+        self.assertEqual(path.read_bytes(),b'unverifiable replacement')
+        state,reason=self.temporary()
+        self.assertEqual(state,'needs_attention')
+        self.assertIn('replacement',reason.lower())
+        self.assertIsNone(self.storage.folder_status(self.job_id))
+
+    def test_verified_remaining_files_are_preserved_on_repeated_sweeps(self):
+        self.interrupt_temporary_cleanup(after_removal=False)
+        remaining={path:path.read_bytes() for path in self.stage.iterdir()}
+        self.assertTrue(remaining)
+        for _ in range(2):self.merge()._finish_temporary_cleanups()
+        self.assertEqual({path:path.read_bytes() for path in self.stage.iterdir()},remaining)
+        state,reason=self.temporary()
+        self.assertEqual(state,'needs_attention')
+        self.assertIn('still present',reason)
+
+    def test_interrupted_cleanup_records_failed_output_verification(self):
+        self.interrupt_temporary_cleanup()
+        Path(self.output['final_path']).write_bytes(b'changed')
+        self.merge()._finish_temporary_cleanups()
+        state,reason=self.temporary()
+        self.assertEqual(state,'needs_attention')
+        self.assertIn('output bytes changed',reason)
+        self.assertEqual(self.storage.status()[0]['output_hash'],self.output['sha256'])
+        self.assertIsNone(self.storage.folder_status(self.job_id))
+
+    def test_absent_staging_file_with_wrong_receipt_keeps_attention(self):
+        self.interrupt_temporary_cleanup()
+        path=self.stage/'checked.m4b'
+        self.assertFalse(path.exists())
+        with connect(self.db) as db:
+            db.execute('UPDATE storage_cleanup_files SET size=size+1 WHERE path=?',(str(path),))
+        self.merge()._finish_temporary_cleanups()
+        state,reason=self.temporary()
+        self.assertEqual(state,'needs_attention')
+        self.assertIn('receipt differs from approved bytes',reason)
+        self.assertIsNone(self.storage.folder_status(self.job_id))
+
+    def test_absent_staging_directory_is_checked_against_removal_receipts(self):
+        self.interrupt_temporary_cleanup()
+        self.stage.rmdir()
+        (self.job/'ownership.json').unlink()
+        self.job.rmdir()
+        self.stage_root.rmdir()
+        self.merge()._finish_temporary_cleanups()
+        self.assertEqual(self.temporary(),('completed',''))
+
     def test_a_cleanup_without_a_record_is_finished_by_the_sweep_once(self):
         self.retire();s=self.merge()
         self.assertEqual((self.temporary(),self.storage.status()),(('pending',''),[]),'the live shape');self.assertTrue(any(self.stage.iterdir()))
@@ -429,7 +511,9 @@ class PublishedBooksKeepNoCopiesTests(unittest.TestCase):
 # 0.21.3: this module's fixtures publish inside their own library; see sorted_fixture (Sergei's deletion rule).
 def setUpModule():
     global _sorted_fixture
+    from scratch_area import module_disposition_owner
     from sorted_fixture import patch_merge_service
+    unittest.addModuleCleanup(module_disposition_owner().close)
     _sorted_fixture = patch_merge_service()
 
 

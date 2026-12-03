@@ -3,9 +3,14 @@ import errno
 import re
 
 RETRY_SECONDS = 60.0
+TEMPORARY_INTERRUPTED = 'Temporary cleanup interrupted; remaining copies retained'
+TEMPORARY_RECONCILIATION_HOLD = 'Interrupted temporary cleanup: '
 # Access/sharing/offline/timeouts may change without any catalog write.
 _WINDOWS = {2, 3, 5, 21, 32, 33, 53, 64, 67, 121, 1231}
 _ERRNO = {errno.ENOENT, errno.EACCES, errno.EPERM, errno.EBUSY, errno.EIO, errno.ETIMEDOUT}
+
+def interrupted_temporary(reason):
+    return isinstance(reason,str) and (reason == TEMPORARY_INTERRUPTED or reason.startswith(TEMPORARY_RECONCILIATION_HOLD))
 
 def transient(error):
     if isinstance(error, InterruptedError):

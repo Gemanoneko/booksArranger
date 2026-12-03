@@ -47,7 +47,9 @@ REPAIR_DANGLING_CHAPTER='dangling_chapter_reference'
 REPAIR_TAIL_OVERRUN='mdat_tail_overrun'
 REPAIR_TRUNCATED_FRAMES='truncated_final_frames'
 REPAIR_MDAT_UNDERSTATED='mdat_size_understated'
-REPAIRS=frozenset({REPAIR_DANGLING_CHAPTER,REPAIR_TAIL_OVERRUN,REPAIR_TRUNCATED_FRAMES,REPAIR_MDAT_UNDERSTATED})
+REPAIR_CHAPTER_IMAGE_COUNT='fixed_chapter_image_count'
+PART_REPAIRS=frozenset({REPAIR_DANGLING_CHAPTER,REPAIR_TAIL_OVERRUN,REPAIR_TRUNCATED_FRAMES,REPAIR_MDAT_UNDERSTATED})
+REPAIRS=PART_REPAIRS|{REPAIR_CHAPTER_IMAGE_COUNT}
 MAX_TAIL_PAD=4096
 # Silence repair bounds: the file may end at most 64 KiB early, and the frames that reach past
 # EOF (only the final audio frames, AAC-LC 1024-sample, mono/stereo) may total at most 1 second.
@@ -184,6 +186,67 @@ def png_sample(data):
         at=end;count+=1
     need(False,'PNG chapter image missing end')
 
+def jpeg_sample(data):
+    """Prove a single baseline JPEG frame and its exact EOI, without decoding pixels.
+
+    ITU-T T.81 Annex B: length-delimited marker segments followed by a scan whose
+    entropy-coded 0xff bytes are stuffed. Multi-scan and abbreviated JPEG are refused.
+    """
+    need(4<len(data)<=MAX_COVER and data[:2]==b'\xff\xd8','Invalid JPEG chapter image signature/size')
+    at=2;components={};quantizers=set();huffman=set();restart=0
+    for _ in range(MAX_BOXES):
+        need(at+4<=len(data) and data[at]==0xff,'JPEG chapter image segment header')
+        marker=data[at+1];length=int.from_bytes(data[at+2:at+4],'big');end=at+2+length
+        need(length>=2 and end<=len(data),'JPEG chapter image segment extent')
+        payload=data[at+4:end];at=end
+        if marker==0xc0:  # SOF0
+            need(not components and len(payload)>=6 and payload[0]==8 and any(payload[1:3]) and any(payload[3:5]),'JPEG chapter image baseline frame')
+            count=payload[5];need(count in (1,3,4) and len(payload)==6+3*count,'JPEG chapter image frame components')
+            for name,sampling,table_id in struct.iter_unpack('BBB',payload[6:]):
+                need(name not in components and 1<=(sampling>>4)<=4 and 1<=(sampling&15)<=4 and table_id<4,'JPEG chapter image component profile')
+                components[name]=table_id
+        elif marker==0xdb:  # DQT, baseline 8-bit tables only
+            need(payload and len(payload)%65==0,'JPEG chapter image quantization extent')
+            for offset in range(0,len(payload),65):
+                table_id=payload[offset]
+                need(table_id<4 and table_id not in quantizers and all(payload[offset+1:offset+65]),'JPEG chapter image quantization table')
+                quantizers.add(table_id)
+        elif marker==0xc4:  # DHT
+            offset=0
+            while offset<len(payload):
+                need(offset+17<=len(payload),'JPEG chapter image Huffman header')
+                selector=payload[offset];count=sum(payload[offset+1:offset+17]);offset+=17+count
+                need(selector in (0,1,2,3,16,17,18,19) and selector not in huffman and 0<count<=256 and offset<=len(payload),'JPEG chapter image Huffman table')
+                huffman.add(selector)
+            need(payload,'JPEG chapter image Huffman extent')
+        elif marker==0xdd:  # DRI
+            need(not restart and len(payload)==2,'JPEG chapter image restart interval')
+            restart=int.from_bytes(payload,'big');need(restart>0,'JPEG chapter image restart interval')
+        elif marker==0xda:  # SOS, one complete interleaved baseline scan
+            count=len(components)
+            need(count and len(payload)==4+2*count and payload[0]==count and payload[-3:]==b'\0\x3f\0' and set(components.values())<=quantizers,'JPEG chapter image scan profile')
+            selectors=dict(struct.iter_unpack('BB',payload[1:-3]))
+            need(selectors.keys()==components.keys() and all((value>>4) in huffman and (16+(value&15)) in huffman for value in selectors.values()),'JPEG chapter image scan selectors')
+            break
+        else:
+            need(0xe0<=marker<=0xef or marker==0xfe,'Unsupported JPEG chapter image marker')
+    else:
+        raise Refused('JPEG chapter image scan missing')
+    next_restart=0;has_data=False
+    while at<len(data):
+        marker_at=data.find(b'\xff',at)
+        need(0<=marker_at<len(data)-1,'JPEG chapter image end missing')
+        has_data=has_data or marker_at>at
+        marker=data[marker_at+1];at=marker_at+2
+        if marker==0xd9:
+            need(has_data and at==len(data),'JPEG chapter image end does not match its sample boundary')
+            return
+        if marker==0:  # entropy byte stuffing, never an end marker
+            has_data=True;continue
+        need(restart and has_data and marker==0xd0+next_restart,'Unexpected marker inside JPEG chapter image scan')
+        next_restart=(next_restart+1)%8;has_data=False
+    raise Refused('JPEG chapter image end missing')
+
 def aac_lc_layout(esds_payload):
     """(sampling_index, channels) for a plain 2-byte AAC-LC AudioSpecificConfig, else refused.
 
@@ -224,7 +287,7 @@ def silent_aac_frame(channels):
     put(7,3);bits.extend([0]*(-len(bits)%8))
     return bytes(int(''.join(map(str,bits[i:i+8])),2) for i in range(0,len(bits),8))
 
-def validate_track(box,mdat_extents,chunk_budget,eof=None,image_read=None):
+def validate_track(box,mdat_extents,chunk_budget,eof=None,image_read=None,repair_image_count=False):
     # free/skip carry no semantics at any level (QuickTime 7 writers leave them inside trak).
     parts=boxes(box.payload);profile(parts,{b'tkhd',b'edts',b'mdia',b'tref',b'udta',b'free',b'skip'})
     tkhd=one(parts,b'tkhd').payload
@@ -237,13 +300,13 @@ def validate_track(box,mdat_extents,chunk_budget,eof=None,image_read=None):
         for i in range(n):
             row=p[8+i*(2*w+4):8+(i+1)*(2*w+4)]
             need(int.from_bytes(row[:w],'big')>0 and int.from_bytes(row[w:2*w],'big',signed=True)>=-1 and row[2*w:]==bytes((0,1,0,0)),'Unsupported edit list rate/value')
-    media=boxes(one(parts,b'mdia').payload);profile(media,{b'mdhd',b'hdlr',b'minf'})
+    media_box=one(parts,b'mdia');media=boxes(media_box.payload);profile(media,{b'mdhd',b'hdlr',b'minf'})
     _,duration=clock(one(media,b'mdhd').payload)
     h=one(media,b'hdlr').payload;full(h);need(len(h)>=24,'Handler header');handler=h[8:12]
     need(handler in (b'soun',b'text',b'vide'),'Unsupported track handler')
-    minf=boxes(one(media,b'minf').payload);profile(minf,{b'smhd',b'vmhd',b'nmhd',b'gmhd',b'dinf',b'stbl',b'hdlr'})
+    minf_box=one(media,b'minf');minf=boxes(minf_box.payload);profile(minf,{b'smhd',b'vmhd',b'nmhd',b'gmhd',b'dinf',b'stbl',b'hdlr'})
     dref(minf,handler)
-    stbl=boxes(one(minf,b'stbl').payload)
+    table_box=one(minf,b'stbl');stbl=boxes(table_box.payload)
     profile(stbl,{b'stsd',b'stts',b'ctts',b'stsc',b'stsz',b'stco',b'co64',b'stss',b'sdtp',b'sgpd',b'sbgp'})
     for kind in {b'stsd',b'stts',b'stsc',b'stsz'}:one(stbl,kind)
     codec=sample_description(one(stbl,b'stsd').payload,handler)
@@ -269,8 +332,10 @@ def validate_track(box,mdat_extents,chunk_budget,eof=None,image_read=None):
         need(all(1<=v<=samples for v in values) and values==sorted(set(values)),'Sync sample bounds')
     deps=one(stbl,b'sdtp',True)
     if deps:full(deps.payload);need(len(deps.payload)==4+samples,'Dependency sample count')
-    sizes=one(stbl,b'stsz').payload;full(sizes);fixed=u32(sizes,4)
-    need(u32(sizes,8)==samples and len(sizes)==12+(0 if fixed else samples*4),'Sample size table')
+    size_box=one(stbl,b'stsz');sizes=size_box.payload;full(sizes);fixed=u32(sizes,4);size_count=u32(sizes,8)
+    fix_count=repair_image_count and handler==b'vide' and fixed>0 and size_count==0 and len(sizes)==12
+    need((size_count==samples or fix_count) and len(sizes)==12+(0 if fixed else samples*4),'Sample size table')
+    image_hash=hashlib.sha256() if fix_count else None
     offsets=[b for b in stbl if b.kind in (b'stco',b'co64')];need(len(offsets)==1,'Ambiguous chunk offset table')
     p=offsets[0].payload;width=4 if offsets[0].kind==b'stco' else 8;nchunks=table(p,width,maximum=chunk_budget)
     need(nchunks>0,'No chunks')
@@ -298,11 +363,13 @@ def validate_track(box,mdat_extents,chunk_budget,eof=None,image_read=None):
                 if position+size>eof:cut.append(j)
                 position+=size
         need(length>0 and any(lo<=start<end<=hi for lo,hi in mdat_extents),'Chunk outside retained mdat')
-        if codec==b'png ':
-            need(image_read is not None,'PNG chapter image reader required');position=start
+        if codec==b'png ' or fix_count:
+            need(image_read is not None,'Chapter image reader required');position=start
+            verify_image=png_sample if codec==b'png ' else jpeg_sample
             for j in range(sample,sample+count):
                 size=fixed or u32(sizes,12+4*j)
-                png_sample(image_read(position,size));position+=size
+                image=image_read(position,size,codec);verify_image(image);position+=size
+                if image_hash is not None:image_hash.update(image)
         spans.append((start,end));sample+=count
     need(sample==samples,'Unmapped samples')
     refs=[];tref=one(parts,b'tref',True);chap_boxes=0
@@ -314,7 +381,11 @@ def validate_track(box,mdat_extents,chunk_budget,eof=None,image_read=None):
     # Track-local user data has no allowed mutable field in this profile; only the exact empty-name
     # shape is kept, byte for byte (the whole trak is compared after the rewrite).
     local=one(parts,b'udta',True);need(local is None or local.raw==EMPTY_TRACK_NAME,'Unsupported track-local user data')
-    return {'id':identity,'handler':handler,'codec':codec,'chap':refs,'chap_boxes':chap_boxes,'samples':samples,'spans':spans,'cut':cut,'sha256':hashlib.sha256(box.raw).hexdigest()}
+    track={'id':identity,'handler':handler,'codec':codec,'chap':refs,'chap_boxes':chap_boxes,'samples':samples,'spans':spans,'cut':cut,'sha256':hashlib.sha256(box.raw).hexdigest()}
+    if fix_count:
+        count_offset=box.header+sum(child.start+child.header for child in (media_box,minf_box,table_box,size_box))+8
+        track['image_count_repair']=(count_offset,fixed,sample,image_hash.hexdigest())
+    return track
 
 def profile_zero_chapter_count(box,mdat_extents,chunk_budget,read_at):
     """Recognize only the observed zero-count QuickTime text writer quirk.
@@ -567,6 +638,9 @@ def plan(source_size,read_at,tags,cover=None,repair=frozenset()):
     REPAIR_TRUNCATED_FRAMES: the final mdat ends at most MAX_TRUNCATED_TAIL bytes early inside
     the last audio frames only (AAC-LC, at most MAX_SILENCE_SECONDS). Those frames become silent
     frames in an appended mdat; every intact frame keeps its bytes, offset and timing.
+    REPAIR_CHAPTER_IMAGE_COUNT: one referenced image track has zero in its fixed-size count.
+    The independent chunk map, decode timing and complete PNG or JPEG boundaries agree on its
+    count; changing that field in the replacement track leaves every sample at its original offset.
     """
     need(type(source_size) is int and 0<source_size<2**63,'Source size')
     need(isinstance(repair,(set,frozenset)) and repair<=REPAIRS,'Unknown repair')
@@ -576,12 +650,13 @@ def plan(source_size,read_at,tags,cover=None,repair=frozenset()):
         need(0<=offset<=source_size and 0<=count<=MAX_MOOV and offset+count<=source_size and header_reads+count<=MAX_MOOV+65536,'Metadata read bound')
         data=read_at(offset,count);need(isinstance(data,bytes) and len(data)==count,'Short protected read');header_reads+=count;return data
     image_reads=0
-    def read_image(offset,count):
+    def read_image(offset,count,codec):
         nonlocal image_reads
         # Separate from metadata reads: at most 8 MiB per image / 32 MiB total. Every
-        # sample is already proven inside retained mdat; do not decode PNG dimensions.
-        need(0<=offset<=source_size and 0<count<=MAX_COVER and offset+count<=source_size and image_reads+count<=MAX_MOOV,'PNG chapter image read bound')
-        data=read_at(offset,count);need(isinstance(data,bytes) and len(data)==count,'Short PNG chapter image read');image_reads+=count;return data
+        # sample is already proven inside retained mdat; do not decode pixel content.
+        format_name='PNG' if codec==b'png ' else 'JPEG'
+        need(0<=offset<=source_size and 0<count<=MAX_COVER and offset+count<=source_size and image_reads+count<=MAX_MOOV,format_name+' chapter image read bound')
+        data=read_at(offset,count);need(isinstance(data,bytes) and len(data)==count,'Short '+format_name+' chapter image read');image_reads+=count;return data
     def is_box(at):
         if source_size-at<8:return False
         head=read(at,8);size=u32(head,0);kind=head[4:8]
@@ -634,7 +709,8 @@ def plan(source_size,read_at,tags,cover=None,repair=frozenset()):
         fixed=profile_zero_chapter_count(track_box,checked,remaining_chunks,read)
         if fixed:
             track,facts=fixed;profile_notes.append(facts)
-        else:track=validate_track(track_box,checked,remaining_chunks,source_size if silence else None,read_image)
+        else:track=validate_track(track_box,checked,remaining_chunks,source_size if silence else None,read_image,
+                                  repair_image_count=REPAIR_CHAPTER_IMAGE_COUNT in repair and not (padding or understated))
         remaining_chunks-=len(track['spans']);tracks.append(track)
     ids=[t['id'] for t in tracks];need(len(set(ids))==len(ids),'Duplicate track identity')
     audio=[t for t in tracks if t['handler']==b'soun'];need(len(audio)==1,'Exactly one audio track required')
@@ -671,6 +747,18 @@ def plan(source_size,read_at,tags,cover=None,repair=frozenset()):
         repairs.append({'kind':REPAIR_DANGLING_CHAPTER,'track_id':audio['id'],'removed':dangling,'kept':keep,
             'repaired_trak_sha256':hashlib.sha256(expected[index]).hexdigest(),
             'description':'The chapter list pointed to missing track '+', '.join(map(str,dangling))+'. That pointer was removed; audio and chapters are unchanged.'})
+    image_counts=[(index,track,track.pop('image_count_repair')) for index,track in enumerate(tracks) if 'image_count_repair' in track]
+    if image_counts:
+        need(len(image_counts)==1 and not repairs and not profile_notes,'Chapter image count repair must stand alone')
+        image_index,track,(offset,fixed,count,image_sha256)=image_counts[0]
+        need(audio['chap'].count(track['id'])==1,'Chapter image count repair requires one audio chapter reference')
+        raw=expected[image_index]
+        need(raw[offset:offset+4]==bytes(4),'Chapter image count field differs')
+        expected[image_index]=raw[:offset]+struct.pack('>I',count)+raw[offset+4:]
+        repairs.append({'kind':REPAIR_CHAPTER_IMAGE_COUNT,'track_id':track['id'],'codec':track['codec'].decode('ascii').strip(),
+            'old_count':0,'sample_count':count,'fixed_sample_bytes':fixed,'trak_count_offset':offset,
+            'image_payload_sha256':image_sha256,'repaired_trak_sha256':hashlib.sha256(expected[image_index]).hexdigest(),
+            'description':f'The chapter-image table recorded zero samples. Verified {count} complete images and corrected only the count. Audio, timing, chapters and images are unchanged.'})
     if expected!=[b.raw for b in track_boxes]:
         rebuilt=iter(expected);payload=b''.join(next(rebuilt) if b.kind==b'trak' else b.raw for b in parts)
         output_movie=Box(movie.kind,movie.start,movie.header+len(payload),movie.header,build(movie.kind,payload,movie.header==16))
@@ -679,8 +767,7 @@ def plan(source_size,read_at,tags,cover=None,repair=frozenset()):
     spans=sorted(span for t in tracks for span in t['spans'])
     need(all(left[1]<=right[0] for left,right in zip(spans,spans[1:])),'Overlapping sample payload')
     appended,dropped=rewrite_metadata(output_movie,tags,cover)
-    # The entire trak bytes, not rounded timestamps, establish preservation; a repaired
-    # chapter reference is the only permitted difference and was rebuilt exactly above.
+    # Compare complete track bytes with the source, plus the exact repairs built above.
     need([b.raw for b in boxes(appended[16:] if appended[:4]==b'\0\0\0\1' else appended[8:]) if b.kind==b'trak']==expected,'Track bytes changed')
     return Plan(source_size,movie.start,movie.size,hashlib.sha256(movie.raw).hexdigest(),appended,
         tuple({k:v for k,v in t.items() if k not in ('spans','chap_boxes','cut')} for t in tracks),tuple(extents),padding,tuple(repairs),media,patches,tuple(dropped),tuple(profile_notes))

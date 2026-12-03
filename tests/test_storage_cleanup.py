@@ -12,7 +12,9 @@ from scanner import connect
 
 class RetentionTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='retention-',dir=Path(__file__).resolve().parents[1]/'scratch')
+        root=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',Path(__file__).resolve().parents[1]/'scratch'))
+        root.mkdir(parents=True,exist_ok=True)
+        self.temp=tempfile.TemporaryDirectory(prefix='retention-',dir=root)
         self.base=Path(self.temp.name);self.library=self.base/'library';self.library.mkdir()
         self.db=self.base/'inventory.sqlite3';self.job_id=str(uuid.uuid4());self.candidate=str(uuid.uuid4())
         self.sources=[]

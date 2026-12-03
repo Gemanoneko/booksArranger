@@ -1,5 +1,6 @@
 """Pure structural M4B preservation fixtures; opaque packets do not prove decoding."""
 import hashlib
+import os
 import struct
 import unittest
 import zlib
@@ -283,8 +284,25 @@ def edit(data,path,function,where=lambda box:True):
 
 is_text=lambda box:handler_of(box)==b'text'
 is_audio=lambda box:handler_of(box)==b'soun'
+is_video=lambda box:handler_of(box)==b'vide'
 STSD_PATH=[b'trak',b'mdia',b'minf',b'stbl',b'stsd']
+STSZ_PATH=[b'trak',b'mdia',b'minf',b'stbl',b'stsz']
 DREF_PATH=[b'trak',b'mdia',b'minf',b'dinf',b'dref']
+
+def zero_image_count(source, fixed):
+    return change_movie(source,lambda p:edit(p,STSZ_PATH,lambda _:bytes(4)+struct.pack('>II',fixed,0),where=is_video))
+
+def zero_png_count_fixture():
+    image=png_image()
+    return zero_image_count(add_chapter_graph(fixture(),image_kind=b'png ',image_samples=(image,)*3),len(image))
+
+def jpeg_image():
+    """One gray 1 × 1 baseline image, one zero-coefficient block with explicit tables."""
+    def segment(marker,payload):return bytes((0xff,marker))+struct.pack('>H',2+len(payload))+payload
+    huffman=bytes((1,))+bytes(16)  # one one-bit code, symbol zero (DC category 0 / AC EOB)
+    return (b'\xff\xd8'+segment(0xdb,b'\0'+bytes((1,))*64)+
+            segment(0xc0,bytes.fromhex('080001000101011100'))+segment(0xc4,b'\0'+huffman+b'\x10'+huffman)+
+            segment(0xda,bytes.fromhex('010100003f00'))+b'\x3f\xff\xd9')
 
 def with_ftyp(source,payload):
     top=unpack(source);ftyp=atom(b'ftyp',payload)
@@ -444,6 +462,92 @@ class DamageRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(Refused,'Unknown repair'):self.plan_for(fixture(),{'loosen'})
 
 
+class ChapterImageCountRepairTests(unittest.TestCase):
+    kind='fixed_chapter_image_count'
+    table_path=STSZ_PATH[:-1]
+
+    def image_source(self, image, codec, *, wide=False):
+        source=add_chapter_graph(fixture(),image_kind=codec,image_samples=(image,)*3)
+        if wide:
+            def widen(table):
+                rows=[]
+                for box in boxes(table):
+                    if box.kind==b'stco':
+                        start=struct.unpack_from('>I',box.payload,8)[0]
+                        rows.append(atom(b'co64',bytes(4)+struct.pack('>IQQ',2,start,start+2*len(image))))
+                    elif box.kind==b'stsc':
+                        rows.append(atom(b'stsc',bytes(4)+struct.pack('>IIIIIII',2,1,2,1,2,1,1)))
+                    else:rows.append(box.raw)
+                return b''.join(rows)
+            source=change_movie(source,lambda movie:edit(movie,self.table_path,widen,where=is_video))
+        return zero_image_count(source,len(image))
+
+    def plan(self, source, repair=True):
+        return plan(len(source),lambda a,n:source[a:a+n],{'title':'Approved'},repair={self.kind} if repair else frozenset())
+
+    def test_only_fixed_count_changes_and_all_other_bytes_are_verified(self):
+        for image,kind,wide in ((png_image(),b'png ',False),(jpeg_image(),b'jpeg',True),(jpeg_image(),b'mjpg',False)):
+            with self.subTest(kind=kind,wide=wide):
+                source=self.image_source(image,kind,wide=wide);read=lambda a,n:source[a:a+n]
+                with self.assertRaisesRegex(Refused,'Sample size table'):self.plan(source,False)
+                repair=self.plan(source);writes=[];receipt=stream_candidate(repair,read,writes.append);candidate=b''.join(writes)
+                fact,=receipt['repairs'];self.assertEqual((fact['kind'],fact['sample_count'],fact['fixed_sample_bytes']),(self.kind,3,len(image)))
+                self.assertEqual(fact['image_payload_sha256'],hashlib.sha256(image*3).hexdigest())
+                self.assertEqual(unpack(source)[b'mdat'].raw,unpack(candidate)[b'mdat'].raw)
+                before=[box.raw for box in boxes(unpack(source)[b'moov'].payload) if box.kind==b'trak']
+                after=[box.raw for box in boxes(unpack(candidate)[b'moov'].payload) if box.kind==b'trak']
+                offset=fact['trak_count_offset'];self.assertEqual(before[-1][offset:offset+4],bytes(4))
+                self.assertEqual(before[:-1],after[:-1]);self.assertEqual(after[-1],before[-1][:offset]+struct.pack('>I',3)+before[-1][offset+4:])
+                self.assertEqual(candidate[:len(source)],source[:repair.movie_offset+4]+b'free'+source[repair.movie_offset+8:])
+                self.assertTrue(verify_candidate(repair,read,len(candidate),lambda a,n:candidate[a:a+n])['all_retained_bytes_verified'])
+                self.assertFalse(self.plan(candidate,False).repairs,'the corrected count passes strict validation')
+                broken=bytearray(candidate);broken[len(source)-1]^=1
+                with self.assertRaises(Refused):verify_candidate(repair,read,len(broken),lambda a,n:bytes(broken[a:a+n]))
+
+    def test_disagreeing_maps_and_invalid_profiles_refuse(self):
+        source=zero_png_count_fixture();top=unpack(source)
+        audio=next(box for box in boxes(top[b'moov'].payload) if box.kind==b'trak' and is_audio(box));first_chunk=audio.raw.index(b'stco')+12
+        audio_offset=struct.unpack_from('>I',audio.raw,first_chunk)[0]
+        def replace(kind,edit_payload,where=is_video):
+            return change_movie(source,lambda p:edit(p,self.table_path+[kind],edit_payload,where=where))
+        for expected,raw in (
+            ('Unmapped samples',replace(b'stsc',lambda p:p[:-8]+struct.pack('>II',2,1))),
+            ('Chunk map profile',replace(b'stsc',lambda p:p[:-4]+struct.pack('>I',2))),
+            ('PNG chapter image signature',replace(b'stco',lambda p:p[:8]+struct.pack('>I',audio_offset))),
+            ('Chunk outside retained mdat',replace(b'stco',lambda p:p[:8]+struct.pack('>I',len(source)-1))),
+            ('Sample size table',replace(b'stsz',lambda p:p+bytes(4))),
+            ('Sample size table',replace(b'stsz',lambda p:p[:8]+struct.pack('>I',2))),
+            ('Sample size table',replace(b'stsz',lambda _:bytes(4)+struct.pack('>II',7,0),where=is_text)),
+            ('Sample size table',replace(b'stsz',lambda _:bytes(4)+struct.pack('>II',3,0),where=is_audio)),
+            ('Single sample description',replace(b'stsd',lambda p:p[:4]+struct.pack('>I',2)+p[8:])),
+            ('PNG chapter image',replace(b'stsz',lambda p:p[:4]+struct.pack('>I',len(png_image())-1)+p[8:])),
+            ('one audio chapter reference',dangling(source,[3])),
+        ):
+            with self.subTest(expected=expected),self.assertRaisesRegex(Refused,expected):self.plan(raw)
+
+    def test_valid_images_overlapping_another_track_refuse(self):
+        source=zero_png_count_fixture();table=self.table_path+[b'stco']
+        # The last track is one contiguous chunk of three images reaching EOF.
+        image_offset=len(source)-3*len(png_image())
+        overlapping=change_movie(source,lambda p:edit(p,table,lambda t:t[:8]+struct.pack('>I',image_offset),where=is_text))
+        with self.assertRaisesRegex(Refused,'Overlapping sample payload'):self.plan(overlapping)
+
+    def test_image_envelope_must_consume_exactly_one_sample(self):
+        no_entropy=jpeg_image()[:-3]+bytes.fromhex('ffd9')
+        for image,codec in ((png_image()+b'apparent padding',b'png '),(jpeg_image()*2,b'jpeg'),(no_entropy,b'jpeg'),
+                            (b'\xff\xd8broken entropy\xff\xd9',b'mjpg'),(png_image(),b'jpeg')):
+            with self.subTest(codec=codec,size=len(image)),self.assertRaises(Refused):self.plan(self.image_source(image,codec))
+
+    def test_image_count_repair_cannot_mix_or_admit_as_automatic_part(self):
+        import m4b_preservation as preservation,m4b_repair
+        source=zero_png_count_fixture();read=lambda a,n:source[a:a+n]
+        diagnosis=m4b_repair.diagnose(len(source),read)
+        self.assertEqual(diagnosis['state'],'repairable');self.assertFalse(m4b_repair.container_only(diagnosis))
+        self.assertEqual(m4b_repair.diagnose(len(source),read,repair=preservation.PART_REPAIRS)['state'],'refused')
+        mixed=dangling(source,[3,2,9]);mixed_read=lambda a,n:mixed[a:a+n]
+        self.assertEqual(m4b_repair.diagnose(len(mixed),mixed_read)['reason'],'Chapter image count repair must stand alone')
+
+
 class RepairAdmissionContractTests(unittest.TestCase):
     """m4b_repair: detection, binding and the approved-equals-applied check."""
     def setUp(self):
@@ -494,7 +598,7 @@ class RepairAdmissionContractTests(unittest.TestCase):
     def test_classify_is_cached_and_check_reads_the_source_once(self):
         import tempfile,m4b_repair
         from pathlib import Path
-        area=Path(__file__).resolve().parents[1]/'scratch'/'m4b-repair-tests';area.mkdir(parents=True,exist_ok=True)
+        area=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',Path(__file__).resolve().parents[1]/'scratch'))/'m4b-repair-tests';area.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=area) as folder:
             path=Path(folder)/'damaged.m4b';path.write_bytes(overrun(fixture(),8))
             manifest=dict(self.manifest,sources=[{'path':str(path),'sha256':'a'*64}]);row=self.row(manifest,'M4B preservation requires review: Top-level extent invalid')
@@ -599,7 +703,7 @@ class SilenceRepairDecodeTests(unittest.TestCase):
         import shutil,tempfile,threading
         from pathlib import Path
         self.ffmpeg=shutil.which('ffmpeg');self.assertTrue(self.ffmpeg and shutil.which('ffprobe'),'bundled ffmpeg/ffprobe required on PATH')
-        area=Path(__file__).resolve().parents[1]/'scratch'/'m4b-repair-tests';area.mkdir(parents=True,exist_ok=True)
+        area=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',Path(__file__).resolve().parents[1]/'scratch'))/'m4b-repair-tests';area.mkdir(parents=True,exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=area);self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);self.stop=threading.Event()
     def test_silent_frames_decode_to_exact_zero(self):
         import subprocess,m4b_preservation
@@ -613,6 +717,12 @@ class SilenceRepairDecodeTests(unittest.TestCase):
                     self.assertEqual(done.returncode,0,done.stderr);self.assertEqual(len(done.stdout),8*1024*channels*8)
                     self.assertTrue(all(value==0.0 for value in memoryview(done.stdout).cast('d')))
     def test_real_aac_png_chapter_graph_passes_complete_preservation_pipeline(self):
+        self.preserve_real_aac_png()
+
+    def test_real_aac_approved_chapter_image_count_repair_passes_final_checks(self):
+        self.preserve_real_aac_png(repair_count=True)
+
+    def preserve_real_aac_png(self, *, repair_count=False):
         import audio_pipeline as pipeline
         full=self.root/'full.m4b';source=self.root/'source00000.m4b';cover=self.root/'cover.png'
         pipeline.run_owned([self.ffmpeg,'-hide_banner','-v','error','-xerror','-nostdin','-n','-f','lavfi','-i','sine=frequency=997:sample_rate=44100:duration=0.5',
@@ -620,6 +730,7 @@ class SilenceRepairDecodeTests(unittest.TestCase):
         top=unpack(full.read_bytes());gap=sum(b.size for kind,b in top.items() if kind not in (b'ftyp',b'moov',b'mdat'))
         base=top[b'ftyp'].raw+relocate(top[b'moov'].raw,-gap)+top[b'mdat'].raw
         image=png_image();raw_source=add_chapter_graph(base,image_kind=b'png ',image_samples=(image,image)).replace(b'chapter',b'\0\5First',1)
+        if repair_count:raw_source=zero_image_count(raw_source,len(image))
         source.write_bytes(raw_source);cover.write_bytes(image)
         raw=pipeline.probe(source,self.root,self.stop);duration,profile=pipeline.audio_info(raw)
         stream=next(s for s in raw['streams'] if s.get('codec_type')=='audio')
@@ -629,6 +740,10 @@ class SilenceRepairDecodeTests(unittest.TestCase):
         manifest={'sources':[{'path':str(source),'sha256':pipeline.digest(source),'size':facts.st_size,'modified':str(facts.st_mtime_ns)}],
             'metadata':{'title':'Private PNG chapters','canonical_author':'Fixture Author'},'source_chapters':chapters,
             'cover':{'path':str(cover),'sha256':pipeline.digest(cover)}}
+        if repair_count:
+            from m4b_repair import diagnose_path,SCHEMA
+            diagnosis=diagnose_path(source);self.assertEqual(diagnosis['state'],'repairable')
+            manifest['m4b_repair']={'schema':SCHEMA,'repairs':diagnosis['repairs'],'note':' '.join(diagnosis['damage'])}
         output,validation=pipeline._preserve_single_m4b(manifest,self.root,source.name,[duration],cover,self.stop,lambda *_:None,encoding,
             {'title':'Private PNG chapters','artist':'Fixture Author','album_artist':'Fixture Author','media_type':'2'})
         self.assertTrue(validation['metadata_preservation']['pcm_verified'])
@@ -637,7 +752,13 @@ class SilenceRepairDecodeTests(unittest.TestCase):
         self.assertEqual(validation['chapters'],chapters);self.assertIn('decoder_configuration',validation['copied_audio_evidence'])
         candidate=output.read_bytes()
         self.assertEqual(unpack(candidate)[b'mdat'].raw,unpack(raw_source)[b'mdat'].raw)
-        self.assertEqual([b.raw for b in boxes(unpack(candidate)[b'moov'].payload) if b.kind==b'trak'],[b.raw for b in boxes(unpack(raw_source)[b'moov'].payload) if b.kind==b'trak'])
+        old=[b.raw for b in boxes(unpack(raw_source)[b'moov'].payload) if b.kind==b'trak']
+        new=[b.raw for b in boxes(unpack(candidate)[b'moov'].payload) if b.kind==b'trak']
+        if repair_count:
+            repair,=validation['damage_repair']['repairs'];self.assertEqual(repair['sample_count'],2)
+            self.assertEqual(validation['damage_repair']['repairs'],manifest['m4b_repair']['repairs'])
+            offset=repair['trak_count_offset'];old[-1]=old[-1][:offset]+struct.pack('>I',2)+old[-1][offset+4:]
+        self.assertEqual(new,old)
         self.assertEqual(source.read_bytes(),raw_source)
     def test_real_aac_cut_inside_final_frames_is_proven(self):
         import audio_pipeline,m4b_preservation,m4b_repair
