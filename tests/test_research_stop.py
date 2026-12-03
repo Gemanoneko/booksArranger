@@ -25,7 +25,7 @@ class AutomaticStopTests(unittest.TestCase):
     def setUp(self):
         fixture_root = Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT', DEFAULT_SCRATCH))
         fixture_root.mkdir(parents=True, exist_ok=True)
-        folder = tempfile.TemporaryDirectory(dir=fixture_root, prefix='research-stop-')
+        folder = tempfile.TemporaryDirectory(dir=fixture_root, prefix='books-research-stop-')
         self.addCleanup(folder.cleanup)
         base = Path(folder.name)
         source = base / 'library'
