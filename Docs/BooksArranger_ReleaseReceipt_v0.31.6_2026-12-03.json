@@ -1,0 +1,60 @@
+{
+  "version": "0.31.6",
+  "release_url": "https://github.com/Gemanoneko/booksArranger/releases/tag/v0.31.6",
+  "release_id": 468296584,
+  "published_at": "2026-12-03T20:18:56Z",
+  "source_commit": "5a3e9a5e72d9bb3dd00d15eafe70dbcd1f3ad003",
+  "tag": "v0.31.6",
+  "tag_target_commit": "e5f43a392938a4b44b4848759ad4bfcf7a9be2ec",
+  "product_digest": "df0053c40610742ed9891d74e6bbbf980fd3ea73be33a5f4e7b23747aec2bd51",
+  "build_id": "eb02c0aa-aa02-46cc-a4b5-86b262d27018",
+  "artifact_manifest_sha256": "069067974fdcbbd9b1784bf6026ad37f62f179805a2b61da441197cbdf6f8016",
+  "release_route": "npm run release",
+  "assets": [
+    {
+      "name": "Books-Arranger-Setup-0.31.6.exe",
+      "size": 211321918,
+      "sha256": "7e843b71f41fb2769fec93fae229be9f4142e225d4bbe18a984507303713f260",
+      "url": "https://github.com/Gemanoneko/booksArranger/releases/download/v0.31.6/Books-Arranger-Setup-0.31.6.exe"
+    },
+    {
+      "name": "Books-Arranger-Setup-0.31.6.exe.blockmap",
+      "size": 221664,
+      "sha256": "4fbd2a7ae5f9174ac1728e27636eda301426104eb8fcb9b038863a2f92bc67c7",
+      "url": "https://github.com/Gemanoneko/booksArranger/releases/download/v0.31.6/Books-Arranger-Setup-0.31.6.exe.blockmap"
+    },
+    {
+      "name": "latest.yml",
+      "size": 360,
+      "sha256": "1d46ca49b799fd5ef8d31d05e81d11bcd1e444c4b6cca648c42de2eb5d880c98",
+      "url": "https://github.com/Gemanoneko/booksArranger/releases/download/v0.31.6/latest.yml"
+    }
+  ],
+  "verification": {
+    "public_release": true,
+    "remote_sha256_and_sizes_match_local": true,
+    "packaged_version": "0.31.6",
+    "installer_payload_equivalent": true
+  },
+  "acceptance": {
+    "qa": "Docs/BooksArranger_QA_v0.31.6_2026-12-03.md",
+    "review": "Docs/BooksArranger_CodeReview_v0.31.6_2026-12-03.md"
+  },
+  "gates": {
+    "entry_log_sha256": "fa177a19cacad40b98520cc1a1487087a040e4c62cda3f68b3d79b35004c904b",
+    "entry_python": 3349,
+    "entry_node": 285,
+    "required_local_updater": "PASS",
+    "publisher_log_sha256": "ff64e9f21810cf614f598142fb04ca3fcaae0ecf2d71da3818df4c14aede6885"
+  },
+  "release_pruning": {
+    "kept": [
+      "v0.31.6",
+      "v0.31.5",
+      "v0.31.4",
+      "v0.31.3"
+    ],
+    "removed_release_and_remote_tag": "v0.31.2",
+    "local_tags_match_origin": true
+  }
+}
