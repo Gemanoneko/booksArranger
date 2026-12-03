@@ -27,6 +27,7 @@ from conversion_progress import approved_scope,completed_book,phase_progress
 from replacement_jobs import Replacements,digest as record_digest,now as replacement_now
 from replacement_retirement import ReplacementRetirement
 from current_audiobook import CurrentAudiobooks
+import cleanup_retry
 import groups
 
 INITIAL_CLEANUP_JOBS={'0b6fedcc-2d95-46a9-a4a3-4192da37ff72','dc4874af-e132-47cd-93ab-85e5b0fbeea7'}
@@ -1478,7 +1479,7 @@ class MergeService:
             if self.__dict__.get('_maintenance'):self._maintenance.update(state='stopping',cancel_requested=True)
             raise InterruptedError('Finished-book checks stopped; remaining files retained')
         if not maintenance and self.jobs._stop.is_set():
-            raise InterruptedError('Temporary cleanup interrupted; remaining copies retained')
+            raise InterruptedError(cleanup_retry.TEMPORARY_INTERRUPTED)
 
     def _working_guard(self):
         self._no_scan();self._background_guard()
@@ -1813,12 +1814,11 @@ class MergeService:
         self._settle_folder_jobs()
 
     def _finish_temporary_cleanups(self):
-        """A finished book whose temporary-file cleanup has no record, or stopped before it started or on a busy
-        catalog, gets it here between sweeps, once per run (v0.16.11, "Storm of the Century": the step after its
-        source cleanup ended without a record, and nothing tried again while the queue kept running). The same
-        cleanup as after a book (_prune_completed, without the recovery purge the sweep does itself); a failure
-        is recorded with its reason. Exact generated working receipts are retried
-        separately even while original-source retirement remains held."""
+        """Revisit incomplete verified cleanup between sweeps, with absence-only checks after interruption.
+
+        Generated working receipts can be retried independently of original-source retirement, except where
+        an interrupted cleanup is still checking or holding those same files.
+        """
         storage=getattr(self,'storage_cleanup',None)
         if storage is None or not hasattr(storage,'status'):return
         stored={row['job_id']:row for row in storage.status()}
@@ -1827,22 +1827,29 @@ class MergeService:
             job_id=row['job_id'];prior=stored.get(job_id)
             # 0.30.0 item A: a retained job's files are never cleaned up; its refusal would be recorded as a held cleanup.
             if job_id in posting or self._retained_cleanup_job(job_id):continue
+            reason=prior['reason'] if prior and prior['state']=='needs_attention' else ''
+            interrupted=cleanup_retry.interrupted_temporary(reason)
             # Generated published-attempt files are independent of original
             # retirement. A held source cleanup must not strand these receipts.
             working_key=('working',job_id)
-            if self._cleanup_due(working_key):
+            if not interrupted and self._cleanup_due(working_key):
                 try:
                     if storage.working_pending(job_id):
                         with self._maintenance_book(job_id,'Checking published working files'):
                             self._prune_working(job_id,raise_errors=True)
                 except InterruptedError:return
                 except Exception as error:self._cleanup_failed(working_key,error)
-            if prior and not (prior['state']=='needs_attention' and (prior['output_hash']=='' or __import__('cleanup_retry').transient(prior['reason']))):continue
+            if prior and not (prior['state']=='needs_attention' and
+                              (reason==cleanup_retry.TEMPORARY_INTERRUPTED or cleanup_retry.transient(reason) or
+                               not interrupted and prior['output_hash']=='')):continue
             if not self._cleanup_due(('temporary',job_id)):continue
             receipt=self.cleanup.status(job_id)
             if receipt and receipt['state']!='completed':continue  # its source cleanup comes first
             try:
-                with self._maintenance_book(job_id,'Checking finished-book cleanup'):self._prune_completed(job_id,stop=_Flag(lambda:self._retention_stop.is_set()))
+                with self._maintenance_book(job_id,'Checking finished-book cleanup'):
+                    stop=_Flag(lambda:self._retention_stop.is_set())
+                    if interrupted:self._prune_completed(job_id,stop=stop,interrupted=prior)
+                    else:self._prune_completed(job_id,stop=stop)
             except InterruptedError:return
             except Exception as error:storage._diagnose(job_id,'',error)
             outcome=next((item for item in storage.status() if item['job_id']==job_id),None)
@@ -1852,11 +1859,12 @@ class MergeService:
 
     def _settle_folder_jobs(self):
         """Resume unfinished housekeeping after transient faults; proof refusals stay retained."""
+        from storage_cleanup import FOLDER_PROVENANCE_HOLD
         storage=getattr(self,'storage_cleanup',None)
         if storage is None or not hasattr(storage,'folder_status'):return
         existing={row['job_id']:row for row in storage.folder_status()}
         pending=[row for row in existing.values() if row['state']=='needs_attention' and
-                 (row['reason']==self.FOLDER_ALREADY_GONE or __import__('cleanup_retry').transient(row['reason']))]
+                 (row['reason'] in (self.FOLDER_ALREADY_GONE,FOLDER_PROVENANCE_HOLD) or cleanup_retry.transient(row['reason']))]
         # A stop between temporary cleanup and folder enrollment must not strand the last step.
         try:
             for receipt in self.cleanup._rows("SELECT job_id FROM source_cleanup WHERE state='completed'"):
@@ -1908,7 +1916,7 @@ class MergeService:
             if raise_errors:raise
         finally:self._post_current=None
 
-    def _prune_completed(self,job_id,source_completed=False,stop=None):
+    def _prune_completed(self,job_id,source_completed=False,stop=None,*,interrupted=None):
         if self._retained_cleanup_job(job_id):return
         with connect(self.inventory.database) as db:raw=db.execute('SELECT manifest FROM audio_jobs WHERE job_id=?',(job_id,)).fetchone()
         manual=bool(raw and json.loads(raw[0]).get('manual_conversion'))
@@ -1920,7 +1928,7 @@ class MergeService:
             if relation and relation['state'] in {'retiring','completed'}:
                 with connect(self.inventory.database) as db:parent=self.replacements.raw_job(db,job_id)
                 if self.retirement.historical_retired(parent,stop=stop):return
-        if not duplicate:self._prune_working(job_id)
+        if not duplicate and interrupted is None:self._prune_working(job_id)
         self.recovery.sync()
         # Between books (not during Start's re-check of every finished book, which the sweep covers).
         if stop is None and (source_completed or (self.cleanup.status(job_id) or {}).get('state')=='completed'):self._purge_recovery_now(job_id)
@@ -1930,7 +1938,8 @@ class MergeService:
         self._post_current=(job_id,'temporary')
         try:
             if not prior or prior['state']!='completed':
-                self.storage_cleanup.run(job_id)
+                if interrupted is None:self.storage_cleanup.run(job_id)
+                else:self.storage_cleanup.run(job_id,interrupted=interrupted)
                 if manual:self._invalidate_manual_projection()
             if not manual:self.storage_cleanup.run_folders(job_id,progress=lambda phase:setattr(self,'_post_current',(job_id,phase)))
         except InterruptedError:raise

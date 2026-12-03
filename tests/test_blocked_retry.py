@@ -2,7 +2,7 @@
 
 Private SQLite/Windows folder fixtures and HTTP handler doubles; no library, catalog copy or media tools.
 """
-import base64,copy,hashlib,io,json,sys,tempfile,threading,time,unittest,uuid
+import base64,copy,hashlib,io,json,os,sys,tempfile,threading,time,unittest,uuid
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from scanner import connect
 from scan_wait import finish_scan
 from working_lifecycle import WorkingLifecycle
 
-AREA=Path(__file__).resolve().parents[1]/'scratch'/'blocked-retry-tests';AREA.mkdir(parents=True,exist_ok=True)
+AREA=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',Path(__file__).resolve().parents[1]/'scratch'))/'blocked-retry-tests';AREA.mkdir(parents=True,exist_ok=True)
 LEGACY='Working cleanup requires attention: Legacy attempt still contains working inputs; exact retirement review required before another snapshot'
 
 

@@ -962,7 +962,16 @@ class WorkingLifecycle:
             # 0.30.0 item A: retained jobs are left out of the query, not skipped after it, so a retained oldest attempt
             # no longer takes the whole limit and stops every later one (housekeeping runs in retained-runtime mode now).
             held=json.dumps(sorted(retained_job_ids(self.database)))
-            for attempt in self._rows("SELECT * FROM working_attempts WHERE state IN ("+','.join('?' for _ in states)+") AND job_id NOT IN (SELECT value FROM json_each(?)) ORDER BY updated LIMIT ?", (*states,held,limit)):
+            query=("SELECT * FROM working_attempts WHERE state IN ("+','.join('?' for _ in states)+")"
+                   " AND job_id NOT IN (SELECT value FROM json_each(?))")
+            params=(*states,held)
+            if storage is not None:
+                from cleanup_retry import TEMPORARY_INTERRUPTED,TEMPORARY_RECONCILIATION_HOLD
+                query+=(" AND (state!='published' OR NOT EXISTS (SELECT 1 FROM storage_cleanup_jobs AS cleanup"
+                        " WHERE cleanup.job_id=working_attempts.job_id AND cleanup.state='needs_attention'"
+                        " AND (cleanup.reason=? OR cleanup.reason LIKE ?)))")
+                params+=TEMPORARY_INTERRUPTED,TEMPORARY_RECONCILIATION_HOLD+'%'
+            for attempt in self._rows(query+" ORDER BY updated LIMIT ?",(*params,limit)):
                 if retained_job(self.database,attempt['job_id']):
                     continue
                 try:

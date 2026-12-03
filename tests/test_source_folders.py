@@ -17,6 +17,7 @@ class SourceFolderTests(unittest.TestCase):
     # come from the exact-handle disposition model; the post-conversion cleanup no longer asks for that capability.
     def setUp(self):
         scratch=Path(__file__).resolve().parents[1]/'scratch/progress-folders-2026-10-10/empty-folder-fixtures'
+        scratch=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',scratch))
         scratch.mkdir(parents=True,exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(prefix='case-',dir=scratch)
         self.base=Path(self.temp.name);self.library=self.base/'library';self.library.mkdir()

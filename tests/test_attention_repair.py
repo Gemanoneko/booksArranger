@@ -3,7 +3,7 @@
 Real AudioJobs ledgers and the real repair_damaged_m4b admission; the review service, resume and
 the worker are doubles. No library, no Z:, no media encoding.
 """
-import copy,hashlib,json,tempfile,threading,time,unittest,uuid
+import copy,hashlib,json,os,tempfile,threading,time,unittest,uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
@@ -15,10 +15,10 @@ import m4b_repair
 from audio_jobs import AudioJobs,RetryRefused,repair_record,RETRY_WORKER_BUSY,REPAIR_WORKER_BUSY,REPAIR_SCANNING,RETRY_BOOK_CHANGED,RETRY_ALL_RUNNING,RETRY_ALL_NONE,RETRY_SCANNING
 from merge_service import MergeService
 from review_backend import CandidateReviewService
-from test_m4b_preservation import TEXT_SOURCE,dangling,fixture
+from test_m4b_preservation import TEXT_SOURCE,dangling,fixture,zero_png_count_fixture
 import test_blocked_retry
 
-AREA=Path(__file__).resolve().parents[1]/'scratch'/'attention-repair-tests';AREA.mkdir(parents=True,exist_ok=True)
+AREA=Path(os.environ.get('BOOKS_QA_FIXTURE_ROOT',Path(__file__).resolve().parents[1]/'scratch'))/'attention-repair-tests'
 LEGACY='Remux changed the decoder configuration or relative audio packet timing'
 REFUSED='M4B preservation requires review: Unsupported structural box'
 OUTSIDE='M4B preservation requires review: Fixture shape outside REASONS'  # never in his REASONS
@@ -55,6 +55,7 @@ class Ledger:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(parents=True,exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=AREA);self.addCleanup(self.temp.cleanup)
         self.l=Ledger(self.temp.name);self.addCleanup(self.l.jobs.close)
         # The background repair check reads sources; tests that need it call it explicitly.
@@ -254,6 +255,16 @@ class RepairAdmissionTests(Base):
     def test_an_intact_source_has_no_repair(self):
         job_id,_=self.l.failed(REFUSED,fixture(),name='intact')
         self.assertEqual(self.s._repair_damaged_m4b(self.l.row(job_id),100,in_worker=True),{'requeued':False,'reason':'No provable repair: the source is intact','cause':'unknown'})
+
+    def test_zero_fixed_chapter_image_count_is_admitted_by_normal_repair(self):
+        source=zero_png_count_fixture()
+        job,manifest=self.l.failed('M4B preservation requires review: Sample size table',source,name='zero-count-images')
+        self.s.reviews.build_manifest=lambda *args,**kwargs:dict(manifest,job_id=str(uuid.uuid4()))
+        outcome=self.s._repair_damaged_m4b(self.l.row(job),100,in_worker=True)
+        self.assertTrue(outcome['requeued'],outcome)
+        stored=json.loads(self.l.row(outcome['job_id'])['manifest'])
+        self.assertEqual(m4b_repair.approved_repairs(stored),{'fixed_chapter_image_count'})
+        self.assertEqual(Path(manifest['sources'][0]['path']).read_bytes(),source)
 
     def test_button_request_rules(self):
         identity=self.manifest['candidate_id']

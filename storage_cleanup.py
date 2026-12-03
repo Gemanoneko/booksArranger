@@ -12,6 +12,7 @@ import uuid
 import sqlite3
 import traceback
 import threading
+from cleanup_retry import TEMPORARY_RECONCILIATION_HOLD, interrupted_temporary
 from sqlite_retry import transaction
 from pathlib import Path
 from scanner import connect
@@ -47,6 +48,9 @@ REMOVED_FILES_TABLE = ('CREATE TABLE IF NOT EXISTS source_folder_removed_files(i
                        'candidate_id TEXT,folder TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,modified_ns TEXT NOT NULL,'
                        'state TEXT NOT NULL,detail TEXT NOT NULL,at TEXT NOT NULL,updated TEXT NOT NULL)')
 FOLDER_RETRY = 'Folder cleanup tries again later: '  # ruling 77b: a run that failed on the drive (unreachable, a listing failed)
+FOLDER_PROVENANCE_HOLD = 'Source-folder receipt escaped approved source provenance'
+LEGACY_FOLDER_HOLD = 'Historical source-folder cleanup: '
+LEGACY_FOLDERS_ABSENT = 'Historical source folders were already absent'
 
 
 def leftover_verdict(entry):
@@ -96,7 +100,7 @@ class StorageCleanup:
 
     @staticmethod
     def _cas(db, table, expected, target):
-        key = 'path' if table != 'storage_cleanup_jobs' else 'job_id'
+        key = 'job_id' if table in ('storage_cleanup_jobs','source_folder_cleanup_jobs') else 'path'
         actual = db.execute('SELECT * FROM '+table+' WHERE '+key+'=?', (target[key],)).fetchone()
         actual = dict(actual) if actual else None
         if actual == target:return target
@@ -129,7 +133,7 @@ class StorageCleanup:
             return self._cas(db,'storage_cleanup_jobs',frozen[0],frozen[1])
         return transaction(self.database,write)
 
-    def _diagnose(self, job_id, output_hash, error):
+    def _diagnose(self, job_id, output_hash, error, *, interrupted=None):
         frames=[{'file':Path(f.filename).name,'line':f.lineno,'function':f.name} for f in traceback.extract_tb(error.__traceback__)[-12:]]
         diagnostic={'exception_class':type(error).__name__,'message':str(error)[:1000],
                     'sqlite_errorcode':getattr(error,'sqlite_errorcode',None),'sqlite_errorname':getattr(error,'sqlite_errorname',None),
@@ -147,7 +151,10 @@ class StorageCleanup:
             transaction(self.database,append)
         except Exception as secondary:
             diagnostic['secondary'].append({'operation':'diagnostic persistence','exception_class':type(secondary).__name__,'message':str(secondary)[:1000]})
-        try:self._set(job_id,output_hash,'needs_attention',str(error))
+        try:
+            if interrupted is None:self._set(job_id,output_hash,'needs_attention',str(error))
+            elif not isinstance(error,InterruptedError):
+                self._settle_interrupted(interrupted,'needs_attention',TEMPORARY_RECONCILIATION_HOLD+str(error))
         except Exception as secondary:
             diagnostic['secondary'].append({'operation':'state persistence','exception_class':type(secondary).__name__,'message':str(secondary)[:1000]})
 
@@ -488,10 +495,12 @@ class StorageCleanup:
         revalidate()
         return revalidate
 
-    def _staging(self, stack, job_id, manifest, output):
+    def _staging(self, stack, job_id, manifest, output, *, absence_only=False):
         job = self.stage_root / job_id
-        if not job.exists():
-            return []
+        if absence_only:
+            try:job.lstat()
+            except FileNotFoundError:return []
+        elif not job.exists():return []
         stack.enter_context(DirectoryBoundary(self.stage_root.anchor, job))
         marker = stack.enter_context(VerifiedFile(job / 'ownership.json'))
         if marker.facts()['size'] > 16 * 1024 * 1024 or json.loads(b''.join(marker.chunks()).decode('utf-8')) != {'job_id': job_id, 'manifest': manifest}:
@@ -537,6 +546,8 @@ class StorageCleanup:
                 authorization=authorizations.get(str(path))
                 if authorization:approved=(authorization['sha256'],authorization['size'])
                 if approved is None:
+                    if absence_only:
+                        raise BoundaryError('Staging file still present without exact producer bytes: '+str(path))
                     if re.fullmatch(r'[0-9a-f]{32}\.(stderr|decode-stderr|stdout)',name) or name=='chapters.txt':
                         values=(str(path),job_id,'Legacy evidence lacks exact producer bytes; preserved')
                         def preserve(db):
@@ -656,25 +667,87 @@ class StorageCleanup:
                 if not dry_run:self._dispose(prepared)
             return {'job_id':job_id,'output_sha256':output['sha256'],'files':result,'bytes':sum(item['size'] for item in result),'dry_run':dry_run}
 
-    def run(self, job_id, include_recovery=False):
+    def _verify_interrupted_staging(self, job_id, recorded, targets):
+        """An interrupted cleanup can complete only from verified absence, with no dispositions."""
+        job=self.stage_root/job_id
+        attempt=recorded.get('attempt_id')
+        with connect(self.database) as db:
+            receipts={ordinary(row['path']):dict(row) for row in db.execute(
+                "SELECT * FROM storage_cleanup_files WHERE job_id=? AND kind='staging'",(job_id,))}
+            working={}
+            if attempt and db.execute("SELECT 1 FROM sqlite_master WHERE name='working_files'").fetchone():
+                working={ordinary(row['path']):dict(row) for row in db.execute(
+                    "SELECT * FROM working_files WHERE job_id=? AND attempt_id=? AND state IN ('removed','absent_after_intent')",(job_id,attempt))}
+        expected={path:proof for path,_,proof in targets}
+        if attempt:
+            if str(uuid.UUID(attempt))!=attempt:raise BoundaryError('Invalid published attempt identity')
+            for name,entry in recorded.get('files',{}).items():
+                path=ordinary(job/attempt/name)
+                if path.parent!=job/attempt:raise BoundaryError('Published staging proof escaped its attempt')
+                expected[path]=(entry['sha256'],entry['size'])
+        for path in sorted(receipts.keys() | expected.keys()):
+            self.guard()
+            if not path.is_relative_to(job) or path==job:
+                raise BoundaryError('Staging receipt escaped its owned job: '+str(path))
+            receipt=receipts.get(path) or working.get(path)
+            terminal=receipt and receipt['state'] in TERMINAL
+            try:path.lstat()
+            except FileNotFoundError:pass
+            else:
+                if terminal:raise BoundaryError('A replacement at a discarded-copy path was preserved: '+str(path))
+                raise BoundaryError('Temporary staging file still present: '+str(path))
+            if not terminal:
+                raise BoundaryError('Staging file absence lacks a completed removal receipt: '+str(path))
+            if path in expected and (receipt['sha256'],receipt['size'])!=expected[path]:
+                raise BoundaryError('Missing-copy receipt differs from approved bytes: '+str(path))
+
+    def _settle_interrupted(self, prior, state, reason='', *, output_hash=None):
+        # The original hold stays durable throughout verification. Only its exact row can be settled.
+        target={**prior,'state':state,'reason':reason,'updated':stamp()}
+        if output_hash is not None:target['output_hash']=output_hash
+        return transaction(self.database,lambda db:self._cas(db,'storage_cleanup_jobs',prior,target))
+
+    def run(self, job_id, include_recovery=False, *, interrupted=None):
         if retained_job(self.database,job_id):raise BoundaryError('Historical migration evidence is retained; cleanup is unavailable')
-        output_hash = ''
+        if interrupted is not None and (interrupted['job_id']!=job_id or interrupted['state']!='needs_attention' or
+                                       not interrupted_temporary(interrupted['reason'])):
+            raise BoundaryError('Interrupted temporary cleanup receipt differs')
+        output_hash = interrupted['output_hash'] if interrupted is not None else ''
         self._phase='verify completed output';self._disposition='not_started'
         try:
             with self.protected_cleanup(job_id) as owners:
                 manifest=owners['manifest'];output=owners['parent_output']
+                if interrupted is not None and output_hash and output_hash!=output['sha256']:
+                    raise BoundaryError('Cleanup output provenance changed')
                 output_hash = output['sha256']
                 previous = next((r for r in self.status() if r['job_id'] == job_id), None)
                 if previous and previous['state'] == 'completed' and previous['output_hash'] == output_hash:
                     return
-                self._phase='commit checking receipt'
-                self._set(job_id, output_hash, 'checking')
+                if interrupted is None:
+                    self._phase='commit checking receipt'
+                    self._set(job_id, output_hash, 'checking')
                 with contextlib.ExitStack() as stack:
                     self._phase='verify source retirement'
                     cleanup, members = self._source_safety(stack, job_id, manifest, output)
                     self._phase='verify staging'
                     import publication_reuse
-                    targets = [] if publication_reuse.task(manifest) else self._staging(stack, job_id, manifest, output)
+                    duplicate=bool(publication_reuse.task(manifest))
+                    if interrupted is not None:
+                        targets=[];recorded={}
+                        if not duplicate:
+                            stack.enter_context(DirectoryBoundary(self.stage_root.anchor,self.stage_root.parent))
+                            try:self.stage_root.lstat()
+                            except FileNotFoundError:pass
+                            else:
+                                stack.enter_context(DirectoryBoundary(self.stage_root.anchor,self.stage_root))
+                                targets=self._staging(stack,job_id,manifest,output,absence_only=True)
+                            recorded=output['validation'].get('staging_artifacts',{})
+                        self._verify_interrupted_staging(job_id,recorded,targets)
+                        self.guard()
+                        self._phase='commit reconciled completion'
+                        self._settle_interrupted(interrupted,'completed',output_hash=output_hash)
+                        return
+                    targets = [] if duplicate else self._staging(stack, job_id, manifest, output)
                     if cleanup and include_recovery:
                         recovery_dir=self.recovery_root/cleanup['id']
                         stack.enter_context(DirectoryBoundary(self.recovery_root.anchor,recovery_dir))
@@ -700,7 +773,7 @@ class StorageCleanup:
                 self._phase='commit completed receipt'
                 self._set(job_id, output_hash, 'completed')
         except Exception as error:
-            self._diagnose(job_id,output_hash,error)
+            self._diagnose(job_id,output_hash,error,interrupted=interrupted)
             raise
 
 
@@ -710,7 +783,8 @@ class StorageCleanup:
             for row in rows:
                 states=[r[0] for r in db.execute('SELECT state FROM source_folder_cleanup_directories WHERE job_id=?',(row['job_id'],))]
                 row.update(total=len(states),removed=states.count('removed'),absent_after_intent=states.count('absent_after_intent'),retained=states.count('retained_nonempty'),unsupported=states.count('retained_unsupported'))
-                row['retained_details']=[dict(item) for item in db.execute("SELECT path,state,reason FROM source_folder_cleanup_directories WHERE job_id=? AND state LIKE 'retained_%' ORDER BY path LIMIT 50",(row['job_id'],))]
+                # Historical receipts keep their audit states; they no longer describe present folders after reconciliation.
+                row['retained_details']=[] if row['state']=='completed' and row['reason']==LEGACY_FOLDERS_ABSENT else [dict(item) for item in db.execute("SELECT path,state,reason FROM source_folder_cleanup_directories WHERE job_id=? AND state LIKE 'retained_%' ORDER BY path LIMIT 50",(row['job_id'],))]
         return (rows[0] if rows else None) if job_id else rows
 
     def _folder_set(self, job_id, output_hash, state, reason=''):
@@ -1017,6 +1091,102 @@ class StorageCleanup:
         except Exception:
             return False
 
+    @staticmethod
+    def _folder_directory_receipts(db, job_id):
+        rows=db.execute('SELECT * FROM source_folder_cleanup_directories WHERE job_id=?',(job_id,)).fetchall()
+        receipts={ordinary(row['path']):dict(row) for row in rows}
+        if len(receipts)!=len(rows):raise BoundaryError('Historical source-folder receipts have aliased paths')
+        return receipts
+
+    def _verify_legacy_folder_scope(self, root, boundary, receipts, candidates, sources):
+        extra=receipts.keys()-candidates
+        if not extra:
+            raise BoundaryError('Historical direct-child folder receipt is unavailable')
+        for path in sorted(extra):
+            if path.parent!=root or not any(path in source.parents for source in sources):
+                raise BoundaryError('Folder receipt is outside the frozen source ancestry: '+str(path))
+        prefix=[list(item) for item in boundary.identities]
+        for path,receipt in receipts.items():
+            try:
+                ancestry=json.loads(receipt['ancestry'])
+                identity=json.loads(receipt['identity'])['identity']
+            except (TypeError,ValueError,KeyError) as error:
+                raise BoundaryError('Historical folder ancestry receipt is invalid: '+str(path)) from error
+            if (not isinstance(ancestry,list) or not isinstance(identity,list) or len(identity)!=3 or
+                    len(ancestry)!=len(path.parts) or ancestry[:len(prefix)]!=prefix or
+                    ancestry[-1]!=[receipt['path'],*identity]):
+                raise BoundaryError('Recorded folder ancestry differs from the inspected source root: '+str(path))
+
+    def _verify_legacy_folder_absence(self, stack, root, boundary, directories, sources):
+        pinned={root:boundary};absent=set()
+        for paths,label in ((directories,'Source folder'),(sources,'Original source file')):
+            for path in sorted(paths):
+                self.guard()
+                # Inspect from the pinned root and reject reparse points before looking below them.
+                # An absent name under a protected parent also proves its descendants absent.
+                for parent in reversed(path.parents):
+                    if not parent.is_relative_to(root) or parent in pinned:continue
+                    if parent in absent:break
+                    try:parent.lstat()
+                    except FileNotFoundError:
+                        absent.add(parent);break
+                    pinned[parent]=stack.enter_context(DirectoryBoundary(root,parent))
+                else:
+                    try:path.lstat()
+                    except FileNotFoundError:absent.add(path)
+                    else:raise BoundaryError(label+' still present: '+str(path))
+        # Missing names can also be reported by a disconnected share. Require a live listing of its pinned root.
+        with os.scandir(root) as entries:next(entries,None)
+        for held in pinned.values():held.revalidate()
+
+    def _reconcile_legacy_folders(self, prior):
+        """Settle excluded historical directory receipts by observing absence, without entering disposal."""
+        expected={key:prior[key] for key in ('job_id','output_hash','state','reason','updated')}
+        job_id=expected['job_id']
+        try:
+            self.guard()
+            owners=self.cleanup_owners(job_id);manifest=owners['manifest'];output=owners['parent_output']
+            if expected['output_hash']!=output['sha256']:
+                raise BoundaryError('Historical folder cleanup output provenance changed')
+            self._folder_obligations(job_id,manifest,output)
+            if manifest.get('manual_conversion'):
+                raise BoundaryError('Manual conversion has no approved source-folder cleanup')
+            root=ordinary(manifest['root'])
+            candidates=set(self._folder_candidates(manifest))
+            sources={ordinary(source['path']) for source in manifest['sources']}
+            self._check_current_roots(candidates)
+            with connect(self.database) as db:receipts=self._folder_directory_receipts(db,job_id)
+            root.lstat()
+            with DirectoryBoundary(root,root) as boundary:
+                self._verify_legacy_folder_scope(root,boundary,receipts,candidates,sources)
+                directories=receipts.keys()|candidates
+                with contextlib.ExitStack() as pins:
+                    self._verify_legacy_folder_absence(pins,root,boundary,directories,sources)
+                with self.protected_cleanup(job_id):
+                    self._check_current_roots(candidates)
+                    with contextlib.ExitStack() as pins,self._publication_transaction() as publication_db:
+                        db_scope=contextlib.nullcontext(publication_db) if publication_db is not None else connect(self.database)
+                        with db_scope as db:
+                            if publication_db is None:db.execute('BEGIN IMMEDIATE')
+                            self._folder_obligations(job_id,manifest,output)
+                            if self._folder_directory_receipts(db,job_id)!=receipts:
+                                raise BoundaryError('Historical source-folder receipts changed during verification')
+                            self._verify_legacy_folder_absence(pins,root,boundary,directories,sources)
+                            self.guard()
+                            self._cas(db,'source_folder_cleanup_jobs',expected,
+                                      {**expected,'state':'completed','reason':LEGACY_FOLDERS_ABSENT,'updated':stamp()})
+                            db.execute('INSERT INTO source_folder_sweep VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET outcome=excluded.outcome,at=excluded.at',
+                                       (job_id,'gone',stamp()))
+        except InterruptedError:
+            raise
+        except Exception as error:
+            from cleanup_retry import transient
+            prefix=FOLDER_RETRY if transient(error) else ''
+            received={**expected,'reason':prefix+LEGACY_FOLDER_HOLD+str(error),'updated':stamp()}
+            transaction(self.database,lambda db:self._cas(db,'source_folder_cleanup_jobs',expected,received))
+            raise
+        return self.folder_status(job_id)
+
     def sweep_folders(self, job_id):
         """Ruling 76b: one earlier folder cleanup, run again under 74e, settled once. Ruling 77b (after Senua's M2): only an
         outcome seen on a reachable library folder is recorded. 'later' (nothing recorded, the next pass tries again) when the
@@ -1067,7 +1237,11 @@ class StorageCleanup:
             enrolled=db.execute('SELECT 1 FROM source_cleanup WHERE job_id=?',(job_id,)).fetchone()
         if not enrolled:return None
         terminal=self.folder_status(job_id)
-        if terminal and terminal['state'] in ('completed','unsupported') and not rerun:return terminal
+        if terminal:
+            reason=(terminal['reason'] or '').removeprefix(FOLDER_RETRY)
+            if terminal['state']=='needs_attention' and (reason==FOLDER_PROVENANCE_HOLD or reason.startswith(LEGACY_FOLDER_HOLD)):
+                return self._reconcile_legacy_folders(terminal)
+            if terminal['state'] in ('completed','unsupported') and (not rerun or reason==LEGACY_FOLDERS_ABSENT):return terminal
         output_hash=''
         try:
             self.guard()
@@ -1080,7 +1254,7 @@ class StorageCleanup:
             self._check_current_roots(candidates)
             with connect(self.database) as db:
                 prior={ordinary(r[0]) for r in db.execute('SELECT path FROM source_folder_cleanup_directories WHERE job_id=?',(job_id,))}
-            if not prior.issubset(set(candidates)):raise BoundaryError('Source-folder receipt escaped approved source provenance')
+            if not prior.issubset(set(candidates)):raise BoundaryError(FOLDER_PROVENANCE_HOLD)
             self._reconcile_removed_files(job_id)
             with self.protected_cleanup(job_id) as owners:
                 manifest=owners['manifest'];output=owners['parent_output']

@@ -547,7 +547,7 @@ def _repair_part_copy(source,workdir,stop,expected_sha256,duration,on_fraction=l
         def read_at(offset,count):
             if stop.is_set():raise Paused('Part repair paused; this book restarts')
             reader.seek(offset);return reader.read(count)
-        try:plan=m4b_preservation.plan(size,read_at,{'title':m4b_repair.CHECK_TITLE},None,m4b_preservation.REPAIRS)
+        try:plan=m4b_preservation.plan(size,read_at,{'title':m4b_repair.CHECK_TITLE},None,m4b_preservation.PART_REPAIRS)
         except m4b_preservation.Refused:return None
         if not plan.repairs:return None
         plan_generated(candidate);written=[0]
@@ -609,7 +609,7 @@ def _plan_part_repairs(manifest,stop,report=None):
     for index,item in enumerate(manifest.get('sources') or []):
         if not _joined_part(manifest,item.get('path','')):continue
         if stop.is_set():raise Paused('Part check paused; this book restarts')
-        try:diagnosis=m4b_repair.diagnose_path(item['path'],stop)
+        try:diagnosis=m4b_repair.diagnose_path(item['path'],stop,repair=m4b_preservation.PART_REPAIRS)
         except InterruptedError as error:raise Paused('Part check paused; this book restarts') from error
         except OSError:continue  # unreadable: the source checks below say so
         if diagnosis['state']=='repairable':
@@ -662,7 +662,7 @@ def part_chapter_plan(path,workdir,stop,duration,*,source=None,on_check=None):
     end on the repaired copy (the terminal correction's full decode) and checks every other boundary against this plan."""
     path=Path(path)
     if path.suffix.lower()=='.m4b':
-        try:diagnosis=m4b_repair.diagnose_path(path,stop)
+        try:diagnosis=m4b_repair.diagnose_path(path,stop,repair=m4b_preservation.PART_REPAIRS)
         except InterruptedError as error:raise Paused('Chapter check paused') from error
         except OSError:diagnosis={'state':'unreadable'}
         if diagnosis['state']=='repairable':
@@ -1473,6 +1473,7 @@ def _preserve_single_m4b(manifest,stage,name,durations,cover,stop,progress,encod
             source_facts=held_source.facts()
             def read_at(offset,count):incoming.seek(offset);return incoming.read(count)
             approved=m4b_repair.approved_repairs(manifest);fixed=None
+            image_count_repair=m4b_preservation.REPAIR_CHAPTER_IMAGE_COUNT in approved
             try:plan=m4b_preservation.plan(source_facts['size'],read_at,tags,cover_bytes,approved)
             except m4b_preservation.Refused:
                 # Sergei's ruling on damaged parts (2026-11-19): container-only damage (m4b_repair.CONTAINER_ONLY) is no damage.
@@ -1508,10 +1509,14 @@ def _preserve_single_m4b(manifest,stage,name,durations,cover,stop,progress,encod
                     if source_evidence!=output_evidence:raise ValidationError('Preservation changed decoder, packets or presentation')
                     # A source accepted as playing through with a short glitch is compared by the same ordinary decode on both
                     # sides (its audio bytes are copied unchanged, so the glitch is the original's own).
-                    strict=bool(_strict(source))
+                    strict=image_count_repair or bool(_strict(source))
                     source_pcm=native_pcm_evidence(source,stage,stop,expected,encoding,strict=strict)
                     output_pcm=native_pcm_evidence(output,stage,stop,expected,encoding,strict=strict)
                     if source_pcm!=output_pcm:raise ValidationError('Preservation changed complete native decoded audio')
+                    if image_count_repair:
+                        audio=next(track for track in plan.tracks if track['handler']==b'soun')
+                        if output_evidence['relative_packet_timing']['packet_count']!=audio['samples']:
+                            raise ValidationError('Chapter image repair: audio packets do not match the complete sample table')
                     if fixed is not None:
                         # The audio intact (prove_audio_intact's rules): equal packets, presentation and complete strict
                         # decodes above, and every packet of the audio track's sample table readable.

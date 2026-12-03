@@ -343,6 +343,18 @@ class PublishedSnapshotTests(unittest.TestCase):
             self.assertEqual(self.life.reconcile(limit=1,storage=self.storage),[])
         self.assertTrue((stage/'source00000.mp3').exists())
 
+    def test_idle_discharge_leaves_interrupted_temporary_cleanup_files_in_place(self):
+        from cleanup_retry import TEMPORARY_INTERRUPTED,TEMPORARY_RECONCILIATION_HOLD
+        attempt,stage,output=self.published()
+        snapshot=stage/'source00000.mp3'
+        self.storage._set(self.job_id,output['sha256'],'needs_attention',TEMPORARY_INTERRUPTED)
+        for reason in (TEMPORARY_INTERRUPTED,TEMPORARY_RECONCILIATION_HOLD+'Temporary staging file still present'):
+            with connect(self.db) as db:
+                db.execute('UPDATE storage_cleanup_jobs SET reason=? WHERE job_id=?',(reason,self.job_id))
+            self.assertEqual(self.life.reconcile(limit=1,storage=self.storage),[])
+            self.assertEqual(snapshot.read_bytes(),self.original)
+            self.assertEqual(self.life._attempt(self.job_id,attempt)['state'],'published')
+
     def test_unknown_member_stays_protected(self):
         _,stage,_=self.published();(stage/'personal.flac').write_bytes(b'not produced')
         with self.assertRaises(BoundaryError):self.discharge()

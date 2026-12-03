@@ -1,8 +1,8 @@
 """User-requested M4B damage repair: detection, damage description and admission binding.
 
 Never automatic. A repaired child job exists only after the user presses Repair and the
-backend entry point admits it. Detection opens the source read-only and reads only box
-headers and the movie box, within m4b_preservation's own read bound. Nothing here writes,
+backend entry point admits it. Detection opens the source read-only and reads box headers,
+the movie box and bounded chapter images as required by m4b_preservation. Nothing here writes,
 encodes or publishes; the silence-repair proof only decodes, through the caller's owned runner.
 
 The child reuses the failed-M4B repair ledger (manifest key 'm4b_repair'). That gives one
@@ -39,7 +39,7 @@ def container_only(found):
 _MODULE_SHA256=hashlib.sha256(Path(preservation.__file__).read_bytes()).hexdigest()
 _CACHE={};_LOCK=threading.Lock();_CACHE_LIMIT=1024
 
-def diagnose(source_size,read_at):
+def diagnose(source_size,read_at,*,repair=preservation.REPAIRS):
     """Classify one source: intact, damaged and repairable, or refused.
 
     Returns {'state','reason','damage','repairs'}. reason is the remaining refusal (or the
@@ -49,21 +49,21 @@ def diagnose(source_size,read_at):
         preservation.plan(source_size,read_at,{'title':CHECK_TITLE})
         return {'state':'intact','reason':'','damage':[],'repairs':[]}
     except preservation.Refused as error:strict=str(error)
-    try:repaired=preservation.plan(source_size,read_at,{'title':CHECK_TITLE},None,preservation.REPAIRS)
+    try:repaired=preservation.plan(source_size,read_at,{'title':CHECK_TITLE},None,repair)
     except preservation.Refused as error:
         return {'state':'refused','reason':str(error),'damage':[],'repairs':[]}
     repairs=[dict(item) for item in repaired.repairs]
     if not repairs:return {'state':'refused','reason':strict,'damage':[],'repairs':[]}
     return {'state':'repairable','reason':strict,'damage':[item['description'] for item in repairs],'repairs':repairs}
 
-def diagnose_path(path,stop=None):
-    """Read-only handle; header and movie-box reads only."""
+def diagnose_path(path,stop=None,*,repair=preservation.REPAIRS):
+    """Read-only handle bounded by the planner's metadata and image-read limits."""
     with open(Path(path),'rb') as reader:
         size=os.fstat(reader.fileno()).st_size
         def read_at(offset,count):
             if stop is not None and stop.is_set():raise InterruptedError('Repair check stopped')
             reader.seek(offset);return reader.read(count)
-        return diagnose(size,read_at)
+        return diagnose(size,read_at,repair=repair)
 
 def eligible(row):
     """Static rule, no I/O: a failed, unpublished single-.m4b job that is not itself a child.
