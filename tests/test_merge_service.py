@@ -42,7 +42,7 @@ class NativeMoveStartupFenceTests(unittest.TestCase):
 
 class MergeTests(unittest.TestCase):
     def setUp(self):
-        self.set_up_audio()
+        MergeTests.set_up_audio(self)
 
     def set_up_audio(self,count=2,suffix='mp3'):
         self.temp=tempfile.TemporaryDirectory(dir=AREA);self.base=Path(self.temp.name)
