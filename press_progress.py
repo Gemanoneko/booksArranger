@@ -20,6 +20,12 @@ def report(done, total, unit='files', step=None):
             _DONE[threading.get_ident()] = (done, total, unit, step)
 
 
+def phase(step):
+    """A named step that has no meaningful file count."""
+    with _LOCK:
+        _DONE[threading.get_ident()] = (None, None, None, step)
+
+
 def clear(ident=None):
     """Forget the count of a thread (the caller's by default): its press ended."""
     with _LOCK:

@@ -1928,7 +1928,15 @@ const cleanupSteps={originals:'Removing original files','recovery copies':'Check
 // 1.5a: a running queued action's step; 1.5b: a saved decision's labels (row, Waiting item).
 const ACTION_STEPS={cleanup:'Rechecking the audiobook and recovery copies',retry:'Checking this book can be converted again',repair:'Checking the audiobook file for repair',delete:'Deleting files',copy:'Deleting files',
   approve:'Saving the approval',convert:'Queuing the files that remain',separate:'Splitting the folder into separate books',scan_again:"Reading this book's files again",dismiss:'Removing this book from the list',names:'Saving the names',names_forget:'Forgetting the saved names'};
-const APPROVE_PASSES={reading:[1,'Reading each file'],covers:[2,"Reading each file's cover"],checking:[3,'Checking each file'],confirming:[4,'Checking each file again']};
+const APPROVE_PASSES={reading:[1,'Reading each source file'],covers:[2,"Reading each file's cover"],checking:[3,'Verifying source files'],confirming:[4,'Confirming source files']};
+const APPROVE_STEPS={saving_queue:'Waiting for the app to be free',waiting_operation:'Waiting for the app to be free',waiting_catalog:'Waiting for the app to be free',
+  checking_book:'Checking book identity and destination',source_files:'Verifying source files',checking_chapters:'Checking chapters',checking_recordings:'Checking for another recording',saving_approval:'Saving approval',finishing_approval:'Finishing approval'};
+function approvalAction(action){return action==='approve' || action==='convert';}
+function approvalWaiting(step){return ['saving_queue','waiting_operation','waiting_catalog'].includes(step);}
+function approvalStep(step){
+  const pass=APPROVE_PASSES[step];
+  return pass?'Step '+pass[0]+' of 4 - '+pass[1]:APPROVE_STEPS[step] || 'Checking book';
+}
 const DECISION_LABELS={decision_names:['Saving names','Save names'],decision_approve:['Saving approval','Approve'],decision_review:['Saving review','Save review'],decision_tracks:['Saving track review','Save track review'],
   decision_metadata_choices:['Saving choices','Save choices'],decision_file_review:['Saving file review','Save file review']};
 function decisionLabel(key,waiting){return (DECISION_LABELS[key] || ['Saving your answers','Save your answers'])[waiting?1:0];}
@@ -1943,7 +1951,7 @@ function workLabel(row){
   if(row.task_kind==='duplicate_source_cleanup' && ['conversion','cleanup','chapter_check'].includes(row.kind))return row.kind==='cleanup'?'Removing extra source':'Checking extra source';
   if(row.kind==='conversion')return ({paused:'Audiobook paused',pausing:'Pausing audiobook'})[row.state] || 'Converting';
   if(row.kind==='cleanup')return ['originals','recovery copies'].includes(row.step)?'Removing originals':'Cleaning up';
-  if(row.kind==='action')return queueWord(row.label_key);
+  if(row.kind==='action')return approvalAction(row.label_key) && !approvalWaiting(row.step) && !['saving_approval','finishing_approval'].includes(row.step)?'Checking book':queueWord(row.label_key);
   if(row.kind==='bulk')return row.label_key==='retry_selected'?'Retrying selected books':'Retrying all books';
   if(row.kind==='decisions')return decisionLabel(row.label_key,false);
   return WORK_LABELS[row.kind] || 'Working';
@@ -1965,8 +1973,7 @@ function workStep(row,finishing){
     case 'action':{
       // Futaba's 0.30.0 QA A delta, 2: an Approve counts each pass over its files; the pass is named as a step, in the
       // conversion steps' form, so a count that starts again reads as the next step.
-      const pass=row.label_key==='approve'?APPROVE_PASSES[row.step]:null;
-      if(pass)return prefix(`Step ${pass[0]} of 4 - ${pass[1]}`);
+      if(approvalAction(row.label_key))return prefix(approvalStep(row.step));
       return prefix(row.label_key==='join'?`Joining ${plural(Number.isInteger(row.count)?row.count:0,'book','books')} into one book`:ACTION_STEPS[row.label_key] || 'Working');
     }
     case 'bulk':case 'approve_selected':case 'release_selected':return prefix('One book at a time');
@@ -6028,7 +6035,7 @@ function applyQueueOutcome(outcome){
 // A refused queued press (ruling 35): its gate's own words, else the engine's sentence; never the bare refusal.
 function queueAskText(outcome,kind){
   const error={httpStatus:409,body:{code:outcome.code,error:outcome.error,admission_error:outcome.admission_error,job_origin:outcome.job_origin}},row=rows.find(item=>item.id===outcome.book_id);
-  if(chapterDiagnostic(error.body) || error.body.code==='book_converting')return askErrorText(error,kind,row);
+  if(chapterDiagnostic(error.body) || ['book_converting','approval_busy','approval_source_timeout'].includes(error.body.code))return askErrorText(error,kind,row);
   return `${queueWord(outcome.action)} cancelled: ${lowerFirst(askErrorText(error,kind,row))}`;
 }
 // The row line of a queued or running action (1.4), or null.
@@ -6044,6 +6051,10 @@ function queueHint(row){
   }
   const running=queueState.running;if(!queueRunning(row))return null;
   if(running.action==='delete' || running.action==='copy'){const n=Number(running.n) || 0;return n===0?'Removing this book…':n===1?'Deleting 1 file…':`Deleting ${n.toLocaleString()} files…`;}
+  if(approvalAction(running.action)){
+    if(approvalWaiting(running.step))return queueWord(running.action)+' queued. It runs when the app is free.';
+    return approvalStep(running.step)+'…';
+  }
   const asked=Object.keys(ASK_QUEUE).find(kind=>ASK_QUEUE[kind]===running.action);
   if(asked)return ASK_PENDING[asked][1];
   if(running.action==='names' || running.action==='names_forget')return 'Saving these names…';
@@ -6431,6 +6442,11 @@ function askSettled(entry,kind,result,values,preserveDraft=false){
     if(result?.durable){const text=decisionLine({body:{action:'approve'},title:decisionName(row || {title_clue:entry?.title})},result.decision)+(result.code==='series_needed'&&result.message?' '+result.message:'')+(preserveDraft?' Your newer edits are not saved yet.':'');askResults.set(id,{text,warn:result.decision.state==='needs_review'});askNote(text);if(!preserveDraft && result.decision.state==='applied' && (result.job_id || result.approved===true)){askDone.set(id,kind);askDrafts.delete(id);selectedBooks.delete(id);namesDropped(id);}return;}
     if(result?.saved===true && result?.code==='series_needed'){askResults.set(id,{text:result.message,warn:false,code:result.code});queueAnnounce(`${row?askName(row):entry?.title || 'Book'}: ${result.message}`);return;}
     askDone.set(id,kind);askDrafts.delete(id);selectedBooks.delete(id);namesDropped(id);
+    if(['Paused','paused'].includes(state?.audiobook_jobs?.state) && !values?.choice){
+      askNote('Approved. Press Resume audiobook jobs to start conversion.');
+      if(row)watchLeaving(row,'Approved '+askName(row)+'.',result);
+      return;
+    }
     const settled=Math.max(1,Number(ask?.same_author?.count) || 1);
     askNote(values?.choice?`Remembered. ${plural(settled,'book continues','books continue')}.`:kind==='convert'?'Approved 1 book without its missing files. Track it under Queued / creating.':'Approved 1 book. Track it under Queued / creating.');
     if(row)watchLeaving(row,`Approved ${askName(row)}.`,result);
