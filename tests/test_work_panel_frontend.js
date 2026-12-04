@@ -127,18 +127,31 @@ context.after.review.author='Паланик Чак';assert.equal(run('leftAttent
 context.after={...context.before};assert.equal(run('leftAttentionLine(before,after)'),'','still asking: it stays');
 context.before={id:'a2',kind:'candidate',ask:{kind:'title_author',why:'title_missing'}};context.after={id:'a2',kind:'candidate',review:{}};assert.equal(run('leftAttentionLine(before,after)'),'','positive control: only an Author unclear book');
 // Futaba's 0.30.0 QA A delta, 2: an Approve counts each pass over its files, named in the conversion steps' "Step N of 4"
-// form so a count that starts again reads as the next step; with no pass reported the row reads as before.
-assert.equal(run('workStep({kind:"action",label_key:"approve",step:"reading",state:"running"},false)'),'Step 1 of 4 - Reading each file');
+// form. Approval announces its current phase even when it has no file count.
+assert.equal(run('workStep({kind:"action",label_key:"approve",step:"reading",state:"running"},false)'),'Step 1 of 4 - Reading each source file');
 assert.equal(run('workStep({kind:"action",label_key:"approve",step:"covers",state:"running"},false)'),"Step 2 of 4 - Reading each file's cover");
-assert.equal(run('workStep({kind:"action",label_key:"approve",step:"checking",state:"running"},false)'),'Step 3 of 4 - Checking each file');
-assert.equal(run('workStep({kind:"action",label_key:"approve",step:"confirming",state:"running"},false)'),'Step 4 of 4 - Checking each file again');
-assert.equal(run('workStep({kind:"action",label_key:"approve",state:"running"},false)'),'Saving the approval','no pass reported: as before');
+assert.equal(run('workStep({kind:"action",label_key:"approve",step:"checking",state:"running"},false)'),'Step 3 of 4 - Verifying source files');
+assert.equal(run('workStep({kind:"action",label_key:"approve",step:"confirming",state:"running"},false)'),'Step 4 of 4 - Confirming source files');
+assert.equal(run('workStep({kind:"action",label_key:"approve",state:"running"},false)'),'Checking book');
+const approvalPhases={waiting_operation:['Approve','Waiting for the app to be free'],waiting_catalog:['Approve','Waiting for the app to be free'],
+  source_files:['Checking book','Verifying source files'],checking_chapters:['Checking book','Checking chapters'],saving_approval:['Approve','Saving approval']};
+for(const [step,[label,line]] of Object.entries(approvalPhases)){
+  const workRow=JSON.stringify({kind:'action',label_key:'approve',step,state:'running'});
+  assert.equal(run('workLabel('+workRow+')'),label,step);
+  assert.equal(run('workStep('+workRow+',false)'),line,step);
+}
+run("queueState={queued:[],running:{action:'approve',book_id:'a1',step:'waiting_catalog'},outcomes:[]}");
+assert.equal(run("queueHint({id:'a1'})"),'Approve queued. It runs when the app is free.');
+run("queueState.running.step='checking_chapters'");
+assert.equal(run("queueHint({id:'a1'})"),'Checking chapters…');
+assert.equal(run("queueAskText({action:'approve',book_id:'a1',code:'approval_source_timeout',error:'The chapter check timed out before approval was saved. Check that the source drive is available, then try Approve again.'},'approve')"),
+  'The chapter check timed out before approval was saved. Check that the source drive is available, then try Approve again.');
 const approving={id:'action:q6',kind:'action',label_key:'approve',subject:'The Orchard Ledger',step:'confirming',total:6,unit:'files',state:'running',started:ago(5000)};
 for(const [done,percent] of [[5,83],[6,100]]){
   const [row]=show({rows:[{...approving,done}]});
   assert.equal(row.children[0].children[1].textContent,done+' of 6 files');
   assert.equal(row.children[1].value,percent);
-  assert.equal(row.children[1].getAttribute('aria-valuetext'),'Step 4 of 4 - Checking each file again, '+done+' of 6 files');
+  assert.equal(row.children[1].getAttribute('aria-valuetext'),'Step 4 of 4 - Confirming source files, '+done+' of 6 files');
 }
 const [finalizing]=show({rows:[{...conversion,done:conversion.total}]});
 assert.equal(finalizing.children[1].hasAttribute('value'),false);

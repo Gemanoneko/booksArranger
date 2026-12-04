@@ -16,7 +16,7 @@ import functools
 import shutil
 
 from audio_jobs import AudioJobs, repair_record, RetryRefused, StartRefused
-from audio_pipeline import create_private, publish, digest, fingerprint, Paused, PROFILE
+from audio_pipeline import create_private, publish, digest, fingerprint, Paused, MediaTimeout, PROFILE
 from native_io import DirectoryBoundary, ProtectedFiles, VerifiedFile, ordinary
 from review_backend import CandidateReviewService
 from scanner import connect
@@ -204,15 +204,47 @@ def job_origin(manifest):
     return 'unknown'
 
 
+@contextlib.contextmanager
+def foreground(merge):
+    with _BULK_LOCK:merge._foreground_waiters=merge.__dict__.get('_foreground_waiters',0)+1
+    try:yield
+    finally:
+        with _BULK_LOCK:merge._foreground_waiters-=1
+
+
 def operation(method):
     @functools.wraps(method)
     def locked(self,*args,**kwargs):
-        with _BULK_LOCK:self._foreground_waiters=self.__dict__.get('_foreground_waiters',0)+1
-        try:
-            with self.operation_lock:return method(self,*args,**kwargs)
-        finally:
-            with _BULK_LOCK:self._foreground_waiters-=1
+        with foreground(self),self.operation_lock:return method(self,*args,**kwargs)
     return locked
+
+
+class ApprovalRefused(ValueError):
+    def __init__(self,code,message):
+        super().__init__(message)
+        self.code=code
+
+
+APPROVAL_ADMISSION_SECONDS=4
+
+
+@contextlib.contextmanager
+def approval_admission(merge):
+    """Bound the wait on the catalog guards before any approval writes."""
+    import press_progress
+    deadline=time.monotonic()+APPROVAL_ADMISSION_SECONDS
+    try:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(foreground(merge))
+            for lock,step in ((merge.operation_lock,'waiting_operation'),
+                              (merge.reviews.lock,'waiting_catalog'),(merge.inventory.group_lock,'waiting_catalog')):
+                press_progress.phase(step)
+                if not lock.acquire(timeout=max(0,deadline-time.monotonic())):
+                    raise ApprovalRefused('approval_busy','The catalog stayed busy, so approval wasn’t saved. Try Approve again.')
+                stack.callback(lock.release)
+            press_progress.phase('checking_book')
+            yield stack.close
+    finally:press_progress.clear()
 
 
 class FolderOpenRefused(ValueError):
@@ -4753,21 +4785,28 @@ class MergeService:
         fingerprint (ruling 76a): the files the row showed; with it, his Approve applies to the book as it is now when only
         its records moved on, and replaces a job automatic processing queued and has not started (put back if his Approve is
         refused with nothing filed). Raises ValueError with the reason it is refused."""
-        if decision is not None:
-            from durable_decisions import DecisionChanged,packed
-            row=self.reviews._row('Audiobooks',id,revision)
-            with connect(self.inventory.database) as db:
-                db.execute('BEGIN');saved,_=decision.check_current(db,row)
-                expected={'title':None,'author':None,'without_missing':False,'choice':None,'path':None,'names':None}|json.loads(saved['payload'])
-                actual={'title':title,'author':author,'without_missing':without_missing,'choice':choice,'path':path,'names':names}
-                if saved['action']!='approve' or packed(expected)!=packed(actual):raise DecisionChanged('Approve values differ from the durably accepted decision')
-        revision=self._his_revision(id,revision,fingerprint) if path is not None else revision
-        replaced=self._replace_automatic_job(id,**({'decision':decision} if decision is not None else {})) if fingerprint else None
-        approval={'decision':decision} if decision is not None else {}
-        try:return self._approve_values(id,revision,title,author,without_missing,choice,path,names,approval)
-        except BaseException:
-            if decision is None and replaced and not (approval.get('accepted') or approval.get('answered')):self._restore_automatic_job(replaced,id)
-            raise
+        with approval_admission(self) as release_admission:
+            if decision is not None:
+                from durable_decisions import DecisionChanged,packed
+                row=self.reviews._row('Audiobooks',id,revision)
+                with connect(self.inventory.database) as db:
+                    db.execute('BEGIN');saved,_=decision.check_current(db,row)
+                    expected={'title':None,'author':None,'without_missing':False,'choice':None,'path':None,'names':None}|json.loads(saved['payload'])
+                    actual={'title':title,'author':author,'without_missing':without_missing,'choice':choice,'path':path,'names':names}
+                    if saved['action']!='approve' or packed(expected)!=packed(actual):raise DecisionChanged('Approve values differ from the durably accepted decision')
+            revision=self._his_revision(id,revision,fingerprint) if path is not None else revision
+            replaced=self._replace_automatic_job(id,**({'decision':decision} if decision is not None else {})) if fingerprint else None
+            approval={'release_admission':release_admission}
+            if decision is not None:approval['decision']=decision
+            try:return self._approve_values(id,revision,title,author,without_missing,choice,path,names,approval)
+            except BaseException as error:
+                if decision is None and replaced and not (approval.get('accepted') or approval.get('answered')):self._restore_automatic_job(replaced,id)
+                if isinstance(error,MediaTimeout) and not approval.get('accepted'):
+                    import press_progress
+                    progress=press_progress.read(threading.get_ident())
+                    check='chapter' if progress and progress[3]=='checking_chapters' else 'source'
+                    raise ApprovalRefused('approval_source_timeout',f'The {check} check timed out before approval was saved. Check that the source drive is available, then try Approve again.') from error
+                raise
 
     def _approve_values(self,id,revision,title,author,without_missing,choice,path,names,approval):
         if names is None:return self._approve_book(id,revision,title,author,without_missing,choice,path,press=approval)
@@ -4908,7 +4947,7 @@ class MergeService:
         # left the to-do list until the next Start. The destination is checked before anything is written; the late check
         # in build_manifest stays (and the publication itself never overwrites).
         _relative,destination,_reason=self._approval_destination(row,result)
-        if destination and os.path.lexists(destination) and not self._recording_review(row,result,threading.Event()):raise ValueError('An audiobook already exists at this path; nothing was overwritten')
+        if destination and os.path.lexists(destination) and not self._recording_review(row,result,threading.Event(),approval_progress=True):raise ValueError('An audiobook already exists at this path; nothing was overwritten')
         # 0.31.0 step 1c: nor when another row plans this name or a book waiting to convert has it (a late clash: the row
         # showed it free). Refused with its own code (same_name) and the other books; nothing is written.
         shared=self._destination_shared(row,destination,_relative) if destination else None
@@ -4939,6 +4978,12 @@ class MergeService:
             fresh,job=self._queued_row(id),press['job_id']
         finally:presses.discard(stop)
         press['accepted']=True
+        # The new job is durable. Its rule, list and research follow-up need no approval admission.
+        release_admission=press.get('release_admission')
+        if release_admission is not None:
+            release_admission()
+            import press_progress
+            press_progress.phase('finishing_approval')
         # The book is approved: his English-spelling answer becomes his rule for the author (m7). A failure to save it never
         # turns the accepted Approve into a refusal; the author's other books then ask again.
         try:
@@ -5115,6 +5160,8 @@ class MergeService:
             if approved_by is not None:reasons=[r for r in reasons if r in self.APPROVAL_SAFETY_REASONS]
             if reasons:raise ValueError('; '.join(reasons))
             paths=[m['path'] for m in gate_row['members']]
+            import press_progress
+            if approved_by is not None:press_progress.phase('source_files')
             with contextlib.ExitStack() as stack:
                 for parent in {str(Path(p).parent) for p in paths}:stack.enter_context(DirectoryBoundary(self.reviews._source_root(current),parent))
                 stack.enter_context(ProtectedFiles(paths))
@@ -5126,7 +5173,6 @@ class MergeService:
                     try:
                         profiles=[];own_chapters={}
                         # Futaba's 0.30.0 QA A delta, 2: each pass over the files counts them on the running press's row.
-                        import press_progress
                         press_progress.report(0,len(paths),'files','reading')
                         for counted,path in enumerate(paths,1):
                             raw_profile=probe(path,self.reviews.cache,stop)
@@ -5214,7 +5260,7 @@ class MergeService:
                                 context=self.reviews._context(fresh);context['cover_choices']=fresh['cover_choices']+[selected_cover]
                                 fresh=self.reviews._write(fresh,context,bump=False,**(saved_step('neutral_cover')|{'effect_values':{'selected_cover':selected_cover}} if (queued or {}).get('decision') is not None else {}))
                                 result['metadata_facts']['cover']={'kind':'neutral'}
-                            reuse_parent=self._recording_review(gate_row,result,stop)  # the files being converted
+                            reuse_parent=self._recording_review(gate_row,result,stop,approval_progress=approved_by is not None)
                         else:
                             covers=[c for c in fresh['cover_choices'] if c['source_label'].startswith('Embedded artwork:')]
                             if len(covers)!=1:raise ValueError('Cover not verified')
@@ -5263,7 +5309,8 @@ class MergeService:
                             # Pending metadata stays invisible to approval counts/public creation.
                             fresh=self.reviews._write(fresh,context,bump=False,**(saved_step('approved_checkpoint')|{'effect_values':{'metadata_approved':True}} if (queued or {}).get('decision') is not None else {}))
                             try:
-                                manifest=self.reviews.build_manifest('Audiobooks',fresh['id'],fresh['revision'],allow_automatic_pending=True,stop=stop,**({'reuse_parent':reuse_parent} if standing and reuse_parent else {}))
+                                manifest=self.reviews.build_manifest('Audiobooks',fresh['id'],fresh['revision'],allow_automatic_pending=True,stop=stop,approval_progress=approved_by is not None,**({'reuse_parent':reuse_parent} if standing and reuse_parent else {}))
+                                if approved_by is not None:press_progress.phase('saving_approval')
                                 approved=copy.deepcopy(context);approved.pop('automatic_pending',None)
                                 approved['automatic_approval']={'matcher_version':VERSION,'work_id':result['work']['id'],'sources':result['sources'],'approved_utc':__import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}
                                 # Queue insertion and final approval become durable together.
@@ -5840,18 +5887,22 @@ class MergeService:
         if not in_worker:self.resume()
         return result|{'requeued':True,'job_id':child,'parent_job_id':parent['job_id'],'damage':diagnosis['damage'],'reason':'Repair admitted as new work'}
 
-    def _recording_review(self,row,result,stop):
+    def _recording_review(self,row,result,stop,*,approval_progress=False):
         """Full source-byte comparisons only; freshly validate any completed counterpart."""
         from recording_classification import classify_recording
-        from audio_pipeline import source_chapters
+        import press_progress
         def chapter_hash(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
         facts=result['metadata_facts'];review=result['review']
         tracks=[]
         for member in row['members']:
             if stop.is_set():raise InterruptedError()
+            if approval_progress:press_progress.phase('source_files')
             source_hash=digest(member['path'],stop)
             bound={'sha256':source_hash,'size':member['size'],'modified':member['modified']}
-            chapters=self.reviews.source_chapter_plan(row,member,bound,stop,joined=len(row['members'])>1)['chapters'] if Path(member['path']).suffix.lower()=='.m4b' else []
+            chapters=[]
+            if Path(member['path']).suffix.lower()=='.m4b':
+                if approval_progress:press_progress.phase('checking_chapters')
+                chapters=self.reviews.source_chapter_plan(row,member,bound,stop,joined=len(row['members'])>1)['chapters']
             tracks.append({'source_sha256':source_hash,'size_bytes':member['size'],'chapter_sha256':chapter_hash(chapters)})
         def entry(identity,work_ids,meta,policy,source_tracks,complete=True):
             recording=policy.get('recording_language') or {}
@@ -5859,6 +5910,7 @@ class MergeService:
                 'series_volume':meta.get('number') or None,'narrator':{'value':meta.get('narrator',''),'verified':bool(meta.get('narrator'))},
                 'recording_language':{'value':recording.get('value'),'verified':recording.get('basis') in ('embedded','recording_credit')},
                 'edition':{'value':'','verified':False},'manifest':{'complete':complete,'observed_count':len(source_tracks),'tracks':source_tracks}}
+        if approval_progress:press_progress.phase('checking_recordings')
         candidate=entry(row['id'],facts['work_ids'],review,facts,tracks);existing=[];related=[]
         for job in self.jobs.status()['jobs']:
             manifest=job['manifest'];other_id=manifest['candidate_id']

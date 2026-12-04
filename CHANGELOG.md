@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.31.8] - 2026-12-04
+
+### Fixed
+
+- Private candidate: Show ongoing approvals in Work and explain a busy approval before the operator retries.
+
 ## [v0.31.7] - 2026-12-04
 
 ### Added

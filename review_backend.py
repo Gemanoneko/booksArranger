@@ -964,7 +964,7 @@ class CandidateReviewService:
             raise
         finally:activity.pop(row['id'],None)
 
-    def build_manifest(self,library,id,revision,allow_existing_job=False,allow_automatic_pending=False,stop=None,held=None,reuse_parent=None):
+    def build_manifest(self,library,id,revision,allow_existing_job=False,allow_automatic_pending=False,stop=None,held=None,reuse_parent=None,*,approval_progress=False):
         """held (0.21.0 in-place publication only): {normcase path: {'sha256','source_chapters'}} for a source the
         converting job holds deny-writers after proving its reviewed bytes in full; its metadata edit changes size."""
         import reacquire_sources,source_proofs
@@ -1022,6 +1022,7 @@ class CandidateReviewService:
                     from audio_pipeline import source_chapters
                     proof=held.get(os.path.normcase(os.path.abspath(sources[0]['path'])))
                     # A held in-place source is open for DELETE (no reader may open it); its chapters were re-probed after the edit.
+                    if approval_progress:press_progress.phase('checking_chapters')
                     manifest['source_chapters']=copy.deepcopy(proof['source_chapters']) if proof is not None else self.source_chapter_plan(row,next(m for m in members.values() if m['path']==sources[0]['path']),sources[0],stop or threading.Event(),joined=False)['chapters']
                 else:
                     from groups import PART_SET_MAX
@@ -1031,6 +1032,7 @@ class CandidateReviewService:
                         # on each protected snapshot; parts without any chapters (and a book's many chapter files) keep one
                         # chapter per part as before.
                         from audio_pipeline import part_chapter_name
+                        if approval_progress:press_progress.phase('checking_chapters')
                         plan=[{'name':part_chapter_name(m),**self.source_chapter_plan(row,m,source,stop or threading.Event(),joined=True)}
                               for m,source in zip(chosen,sources)]
                         for part in plan:

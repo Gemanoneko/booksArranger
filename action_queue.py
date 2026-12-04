@@ -517,6 +517,8 @@ class ActionQueue:
             self._prune()
             queued = [self._shown(item) | {'position': index + 1, 'blocker': {'kind': item['blocker']} if item['blocker'] else None} for index, item in enumerate(self.items)]
             running = None if self.running is None else self._shown(self.running) | self._progress()
+            if running and running['action'] in ('approve', 'convert'):
+                running.setdefault('step', 'saving_queue')
             outcomes = copy.deepcopy(self.outcomes)
         return {'queued_actions': queued, 'queue_running': running, 'queue_outcomes': outcomes}
 
@@ -792,7 +794,8 @@ class ActionQueue:
         found = press_progress.read(self.__dict__.get('_runner_ident'))
         if not found:
             return {}
-        return {'done': found[0], 'total': found[1], 'unit': found[2]} | ({'step': found[3]} if found[3] else {})
+        amount = {'done': found[0], 'total': found[1], 'unit': found[2]} if found[1] is not None else {}
+        return amount | ({'step': found[3]} if found[3] else {})
 
     def _run(self, item):
         """The outcome for the page, or None when a blocker refused it (it is queued again at the front)."""

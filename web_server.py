@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from catalog_owner import BASE, catalog_lock
-from merge_service import QUIET_MAX_AGE, StatusUnavailable, MergeService
+from merge_service import QUIET_MAX_AGE, StatusUnavailable, MergeService, ApprovalRefused
 from review_backend import ATTENTION_GROUPS
 from metadata import GENRES
 from scanner import DEFAULT_ROOTS, Inventory, connect
@@ -737,6 +737,8 @@ class BrowserServer(ThreadingHTTPServer):
                 return {'result': 'done', 'answer': {'library': library}}
         except MergeService.SeriesAsked as answer:
             return {'result':'saved','code':answer.code,'answer':answer.payload()}
+        except ApprovalRefused as error:
+            return {'result':'refused','code':error.code,'error':str(error)}
         except ValueError as error:
             text = str(error)
             if self.actions.item_blocker(item, held=1):
@@ -1724,6 +1726,8 @@ class Handler(BaseHTTPRequestHandler):
             try:approved=self.server.merge.approve_book(id,revision,title,author,without_missing=without,choice=choice,path=shown,**({'fingerprint':seen} if seen is not None else {}),**({'names':names} if names is not None else {}))
             except MergeService.SeriesAsked as answer:
                 self.response(200,answer.payload());return
+            except ApprovalRefused as error:
+                self.response(409,{'error':str(error),'code':error.code,'row':None});return
             except ValueError as error:
                 text=str(error)
                 # Judy 2026-10-24 (0.22.0 review B5.4): a safety gate is named in the row's refusal line.
